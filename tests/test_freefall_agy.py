@@ -428,15 +428,14 @@ class TestSafeController(unittest.TestCase):
 
         dispatched: list[int] = []
         backend = FastWindowsBackend()
+        self.assertEqual(backend.batch_chars, 8)
+        self.assertGreater(backend.batch_gap_s, 0.0)
         backend.batch_gap_s = 0.0
         backend._dispatch = lambda inputs: dispatched.append(len(inputs))  # type: ignore[method-assign]
 
         backend.post(OSEvent("unicode", text="a" * 40 + "\n" + "b" * 10))
-        # With batch_chars=64: 40 chars (1 batch) + 1 newline + 10 chars (1 batch) = 3 dispatches
-        self.assertEqual(len(dispatched), 3)
-        self.assertEqual(dispatched[0], 80)  # 40 chars * (down + up)
-        self.assertEqual(dispatched[1], 2)   # return down+up
-        self.assertEqual(dispatched[2], 20)  # 10 chars * 2
+        # With batch_chars=8: 40 chars (5x8=16 events) + 1 newline (2) + 10 chars (16 + 4) = 8 dispatches
+        self.assertEqual(dispatched, [16, 16, 16, 16, 16, 2, 16, 4])
 
     def test_mouse_jitter_below_threshold_ignored_above_threshold_pauses(self) -> None:
         pos = [500, 500]
@@ -834,6 +833,257 @@ class TestSafeController(unittest.TestCase):
             content = res[0] if isinstance(res, tuple) else res
             self.assertIn('"matched": true', content[0].text.lower())
             self.assertIn('"ok": true', content[0].text.lower())
+
+        asyncio.run(_run())
+
+    def test_fusion_roles_scaling_enrichment_dedup_and_diff(self) -> None:
+        from freefall_agy.fusion import (
+            compute_element_diff,
+            find_element_by_id,
+            find_element_by_label,
+            format_element_compact,
+            fuse_elements,
+            normalize_uia_role,
+            scale_uia_elements,
+        )
+
+        self.assertEqual(normalize_uia_role("ControlType.Edit", is_password=True, w=200, h=30, label="Pwd"), "password")
+        self.assertEqual(normalize_uia_role("ControlType.Edit", w=200, h=30, label="Search"), "input")
+        self.assertEqual(normalize_uia_role("ControlType.Button", w=32, h=32, label="Send"), "icon")
+        self.assertEqual(normalize_uia_role("ControlType.Button", w=120, h=36, label="Submit"), "button")
+        self.assertEqual(normalize_uia_role("ControlType.Button", w=120, h=36, label=""), "icon")
+        self.assertEqual(normalize_uia_role("ControlType.Hyperlink", w=80, h=20, label="Docs"), "link")
+        self.assertEqual(normalize_uia_role("ControlType.MenuItem", w=80, h=24, label="File"), "menu")
+        self.assertEqual(normalize_uia_role("ControlType.TabItem", w=80, h=24, label="Home"), "tab")
+        self.assertEqual(normalize_uia_role("ControlType.CheckBox", w=20, h=20, label="Agree"), "toggle")
+        self.assertEqual(normalize_uia_role("ControlType.ListItem", w=120, h=40, label="Row"), "item")
+        self.assertEqual(normalize_uia_role("ControlType.Slider", w=120, h=20, label="Vol"), "slider")
+        self.assertEqual(normalize_uia_role("ControlType.Custom", w=40, h=40, label="X"), "control")
+
+        raw_uia = [
+            {"role": "ControlType.Button", "name": "Send", "x": 1800, "y": 900, "w": 40, "h": 40, "is_password": False, "auto_id": "btnSend"},
+            {"role": "ControlType.Button", "name": "Send", "x": 1802, "y": 901, "w": 36, "h": 36, "is_password": False, "auto_id": "btnSendInner"},
+            {"role": "ControlType.Button", "name": "", "x": 200, "y": 200, "w": 160, "h": 60, "is_password": False, "auto_id": ""},
+            {"role": "ControlType.Edit", "name": "Password", "x": 100, "y": 100, "w": 200, "h": 30, "is_password": True, "auto_id": "pw"},
+            {"role": "ControlType.Button", "name": "OffMon", "x": 2500, "y": 100, "w": 40, "h": 40, "is_password": False, "auto_id": ""},
+        ]
+        scaled = scale_uia_elements(
+            raw_uia,
+            mon_left=0,
+            mon_top=0,
+            orig_w=1920,
+            orig_h=1080,
+            dst_w=1024,
+            dst_h=576,
+            sensitive_rects=[(50, 50, 350, 180)],  # hides Password inside sensitive window
+        )
+        labels = [e["label"] for e in scaled]
+        self.assertEqual(labels, ["Send", "Send", ""])
+
+        # OCR enriches unlabeled button and adds standalone text; duplicate "Send" OCR is suppressed.
+        ocr_lines = [
+            {"text": "Open", "x": 149, "y": 123, "left": 130, "top": 115, "w": 38, "h": 16},
+            {"text": "Send", "x": 971, "y": 490, "left": 958, "top": 482, "w": 26, "h": 16},
+            {"text": "Welcome", "x": 500, "y": 50, "left": 470, "top": 42, "w": 60, "h": 16},
+        ]
+        fused = fuse_elements(scaled, ocr_lines, max_elements=10)
+        self.assertEqual([e["id"] for e in fused], [1, 2, 3])
+        self.assertEqual(fused[0]["label"], "Welcome")
+        self.assertEqual(fused[0]["role"], "text")
+        self.assertEqual(fused[1]["label"], "Open")
+        self.assertEqual(fused[1]["src"], "uia")
+        self.assertEqual(fused[2]["label"], "Send")
+        self.assertEqual(fused[2]["role"], "icon")
+        self.assertTrue(format_element_compact(fused[2]).startswith("#3 [icon] Send "))
+        self.assertIs(find_element_by_id(fused, 2), fused[1])
+        self.assertIsNone(find_element_by_id(fused, 99))
+
+        # UIA beats OCR when labels match equally
+        tie = [
+            {"id": 1, "role": "text", "label": "Save", "src": "ocr", "x": 10, "y": 10},
+            {"id": 2, "role": "button", "label": "Save", "src": "uia", "x": 50, "y": 50},
+        ]
+        self.assertEqual(find_element_by_label(tie, "save")["id"], 2)
+
+        # Diff detects added, removed, and moved elements
+        curr = [
+            {"id": 1, "role": "text", "label": "Welcome", "src": "ocr", "x": 500, "y": 50},
+            {"id": 2, "role": "icon", "label": "Send", "src": "uia", "x": 971, "y": 520},  # moved +30px
+            {"id": 3, "role": "button", "label": "Retry", "src": "uia", "x": 300, "y": 300},  # added
+        ]
+        diff = compute_element_diff(fused, curr)
+        self.assertTrue(diff["changed"])
+        self.assertEqual(diff["unchanged_count"], 1)
+        self.assertEqual(len(diff["added"]), 1)
+        self.assertIn("Retry", diff["added"][0])
+        self.assertEqual(len(diff["removed"]), 1)
+        self.assertIn("Open", diff["removed"][0])
+        self.assertEqual(len(diff["moved"]), 1)
+        self.assertIn("Send", diff["moved"][0])
+
+    def test_id_verbs_batch_missing_dry_run_and_sensitive_block(self) -> None:
+        async def _run():
+            ctrl, backend = self._make_ctrl(mode="safe-live")
+            ctrl._last_elements = [
+                {"id": 1, "role": "icon", "label": "Attach", "x": 400, "y": 500, "src": "uia"},
+                {"id": 2, "role": "button", "label": "Send", "x": 900, "y": 500, "src": "uia"},
+                {"id": 3, "role": "input", "label": "Search", "x": 200, "y": 50, "src": "uia"},
+            ]
+            # Multi-step batch supports both `#N` and bare `N`
+            res = await ctrl.execute_lines(["hover_id #3", "click_id 1", "double_id #2"], frame=_dummy_frame())
+            self.assertEqual([r["ok"] for r in res], [True, True, True])
+            self.assertGreater(len(backend.events), 0)
+
+            # Missing ID returns clean error
+            ctrl._last_elements = [{"id": 1, "role": "icon", "label": "Attach", "x": 400, "y": 500, "src": "uia"}]
+            res_miss = await ctrl.execute_lines(["click_id 99"], frame=_dummy_frame())
+            self.assertFalse(res_miss[0]["ok"])
+            self.assertIn("#99", res_miss[0]["error"])
+
+            # Dry-run validates without posting events
+            ctrl_dry, backend_dry = self._make_ctrl(mode="dry-run")
+            ctrl_dry._last_elements = [{"id": 5, "role": "button", "label": "OK", "x": 100, "y": 100, "src": "uia"}]
+            res_dry = await ctrl_dry.execute_lines(["click_id #5"], frame=_dummy_frame())
+            self.assertTrue(res_dry[0]["ok"])
+            self.assertFalse(res_dry[0]["injected"])
+            self.assertEqual(backend_dry.events, [])
+
+            # Sensitive window blocks click_id target inside it
+            pw = WindowInfo(1, 10, "Bitwarden.exe", "Bitwarden", 0, 0, 1000, 800, sensitive=True)
+            ctrl_pw, backend_pw = self._make_ctrl(mode="safe-live", windows=[pw])
+            ctrl_pw._last_elements = [{"id": 1, "role": "button", "label": "Copy", "x": 100, "y": 100, "src": "uia"}]
+            res_pw = await ctrl_pw.execute_lines(["click_id 1"], frame=_dummy_frame())
+            self.assertFalse(res_pw[0]["ok"])
+            self.assertIn("sensitive", res_pw[0]["error"])
+            self.assertEqual(backend_pw.events, [])
+
+        asyncio.run(_run())
+
+    def test_scan_screen_fused_diff_mode_and_sensitive_hwnd_zero(self) -> None:
+        from PIL import Image
+
+        class _FakeFusedVision:
+            def __init__(self):
+                self.calls: list[int] = []
+                self.step = 0
+
+            def scan_fused(self, _path, hwnd):
+                self.calls.append(hwnd)
+                self.step += 1
+                # Base 10 elements so a 1-element change stays well below 70% diff threshold
+                els = [
+                    {"role": "ControlType.Button", "name": f"Btn{i}", "x": 100 + i * 60, "y": 100, "w": 40, "h": 40, "is_password": False, "auto_id": f"b{i}"}
+                    for i in range(10)
+                ]
+                if self.step == 2:
+                    els.append({"role": "ControlType.Button", "name": "Popup", "x": 500, "y": 300, "w": 100, "h": 36, "is_password": False, "auto_id": "pop"})
+                elif self.step == 3:
+                    # Complete screen replacement (>70% change -> full fallback)
+                    els = [
+                        {"role": "ControlType.Button", "name": f"New{i}", "x": 120 + i * 60, "y": 220, "w": 40, "h": 40, "is_password": False, "auto_id": f"n{i}"}
+                        for i in range(10)
+                    ]
+                return {"ok": True, "elements": els, "lines": [], "focus": None, "uia_ms": 12, "ocr_ms": 34}
+
+        normal_win = WindowInfo(1234, 20, "notepad.exe", "Notepad", 0, 0, 1920, 1080, sensitive=False)
+        pw_win = WindowInfo(5678, 30, "Bitwarden.exe", "Bitwarden", 0, 0, 1920, 1080, sensitive=True)
+        fake_img = Image.new("RGB", (1920, 1080), (20, 20, 20))
+        vis = _FakeFusedVision()
+        ctrl, _ = self._make_ctrl(mode="dry-run", windows=[normal_win], fg=normal_win)
+        ctrl._vision = vis
+        ctrl._grab_sanitized_image = lambda **_kw: (fake_img, {"left": 0, "top": 0, "idx": 1}, [normal_win], normal_win, 0)  # type: ignore[method-assign]
+
+        s1 = ctrl.scan_screen(fresh=True)
+        self.assertEqual(vis.calls[-1], 1234)
+        self.assertFalse(s1["diff_mode"])
+        self.assertEqual(s1["uia_count"], 10)
+        self.assertEqual(s1["element_count"], 10)
+        v1 = s1["state_version"]
+
+        # Cached unchanged diff check
+        s1_same = ctrl.scan_screen(since_version=v1)
+        self.assertTrue(s1_same["cached"])
+        self.assertTrue(s1_same["diff_mode"])
+        self.assertFalse(s1_same["changed"])
+        self.assertEqual(s1_same["added"], [])
+
+        # Partial change returns diff_mode=True with added element
+        s2 = ctrl.scan_screen(since_version=v1, fresh=True)
+        self.assertTrue(s2["diff_mode"])
+        self.assertTrue(s2["changed"])
+        self.assertEqual(len(s2["added"]), 1)
+        self.assertIn("Popup", s2["added"][0])
+        v2 = s2["state_version"]
+        self.assertGreater(v2, v1)
+
+        # >70% change falls back cleanly to full compact elements list
+        s3 = ctrl.scan_screen(since_version=v2, fresh=True)
+        self.assertFalse(s3["diff_mode"])
+        self.assertIn("elements", s3)
+
+        # Unknown version falls back cleanly to full compact elements list
+        s_unk = ctrl.scan_screen(since_version=9999)
+        self.assertFalse(s_unk["diff_mode"])
+        self.assertIn("elements", s_unk)
+
+        # Sensitive foreground window MUST pass hwnd=0 to scan_fused (never walk UIA on password managers)
+        ctrl._grab_sanitized_image = lambda **_kw: (fake_img, {"left": 0, "top": 0, "idx": 1}, [pw_win], pw_win, 1)  # type: ignore[method-assign]
+        ctrl.scan_screen(fresh=True)
+        self.assertEqual(vis.calls[-1], 0)
+
+    def test_instant_engine_type_first_and_id_verbs(self) -> None:
+        from freefall_agy.instant_engine import parse_instant
+
+        self.assertEqual(parse_instant("type hello"), [{"kind": "lines", "lines": ['type "hello"']}])
+        self.assertEqual(parse_instant("paste hello"), [{"kind": "lines", "lines": ['paste "hello"']}])
+        self.assertEqual(parse_instant("click #5"), [{"kind": "lines", "lines": ["click_id 5"]}])
+        self.assertEqual(parse_instant("double click #5"), [{"kind": "lines", "lines": ["double_id 5"]}])
+        self.assertEqual(parse_instant("tap id 12"), [{"kind": "lines", "lines": ["click_id 12"]}])
+        self.assertEqual(parse_instant("hover #5"), [{"kind": "lines", "lines": ["hover_id 5"]}])
+        self.assertEqual(parse_instant("move to id 7"), [{"kind": "lines", "lines": ["hover_id 7"]}])
+
+    def test_mcp_scan_since_version_and_act_diff_after(self) -> None:
+        from freefall_agy.mcp_server import build_server
+
+        ctrl, _ = self._make_ctrl(mode="dry-run")
+        ctrl._last_frame = _dummy_frame()
+        ctrl._state_version = 3
+        captured_calls: list[dict[str, Any]] = []
+
+        def _fake_scan(**kw):
+            captured_calls.append(dict(kw))
+            return {
+                "seq": 4,
+                "state_version": 4,
+                "from_version": kw.get("since_version"),
+                "diff_mode": kw.get("since_version") is not None,
+                "changed": True,
+                "added": ["#1 [button] Done (100,100)"],
+                "removed": [],
+                "moved": [],
+                "unchanged_count": 0,
+            }
+
+        ctrl.scan_screen = _fake_scan  # type: ignore[method-assign]
+        server = build_server(ctrl)
+
+        async def _run():
+            tools = await server.list_tools()
+            self.assertEqual(len(tools), 10)
+            res_scan = await server.call_tool("freefall_scan", {"since_version": 2})
+            content_scan = res_scan[0] if isinstance(res_scan, tuple) else res_scan
+            self.assertEqual(captured_calls[-1]["since_version"], 2)
+            self.assertIn('"diff_mode": true', content_scan[0].text.lower())
+
+            res_act = await server.call_tool(
+                "freefall_act",
+                {"lines": ["click 100 100"], "diff_after": True, "observe_wait_ms": 0},
+            )
+            content_act = res_act[0] if isinstance(res_act, tuple) else res_act
+            self.assertEqual(captured_calls[-1]["since_version"], 3)
+            self.assertTrue(captured_calls[-1]["fresh"])
+            self.assertIn('"scan"', content_act[0].text)
+            self.assertIn('"diff_mode": true', content_act[0].text.lower())
 
         asyncio.run(_run())
 

@@ -77,7 +77,10 @@ _SHORTCUT_MAP: dict[str, str] = {
 _SPLIT_RE = re.compile(r"\s*(?:;|\bthen\b)\s*", re.IGNORECASE)
 _OPEN_RE = re.compile(r"^(?:open|launch)\s+(.+)$", re.IGNORECASE)
 _FOCUS_RE = re.compile(r"^(?:focus|switch\s+to)\s+(.+)$", re.IGNORECASE)
-_PASTE_TYPE_RE = re.compile(r"^(?:paste|type)\s+(.+)$", re.IGNORECASE)
+_TYPE_RE = re.compile(r"^type\s+(.+)$", re.IGNORECASE)
+_PASTE_RE = re.compile(r"^paste\s+(.+)$", re.IGNORECASE)
+_CLICK_ID_RE = re.compile(r"^(?:(double)\s+)?(?:click|tap)\s+(?:#|id\s+)(\d+)$", re.IGNORECASE)
+_HOVER_ID_RE = re.compile(r"^(?:hover|move(?:\s+to)?)\s+(?:#|id\s+)(\d+)$", re.IGNORECASE)
 _CELL_RE = re.compile(r"^(?:(double)\s+)?(?:click\s+)?cell\s+([A-Za-z]\d+)$", re.IGNORECASE)
 _CLICK_LABEL_RE = re.compile(r"^(?:(double)\s+)?click\s+(.+)$", re.IGNORECASE)
 _WAIT_RE = re.compile(r"^wait\s+(\d{1,5})(?:\s*ms)?$", re.IGNORECASE)
@@ -137,15 +140,33 @@ def _parse_single_step(
             return None
         return {"kind": "lines", "lines": [f'focus "{_quote_cmd(app_name)}"']}
 
-    # 5. Paste / type -> lossless inline paste verb
-    m = _PASTE_TYPE_RE.match(step)
+    # 5a. Type -> clipboard-safe paced Unicode typing (default)
+    m = _TYPE_RE.match(step)
+    if m:
+        val = _strip_outer_quotes(m.group(1))
+        if not val:
+            return None
+        return {"kind": "lines", "lines": [f'type "{_quote_cmd(val)}"']}
+
+    # 5b. Paste -> explicit lossless clipboard paste
+    m = _PASTE_RE.match(step)
     if m:
         val = _strip_outer_quotes(m.group(1))
         if not val:
             return None
         return {"kind": "lines", "lines": [f'paste "{_quote_cmd(val)}"']}
 
-    # 6. Grid cell click / double-click
+    # 6a. Fused element ID click / double-click / hover (checked before label click!)
+    m = _CLICK_ID_RE.match(step)
+    if m:
+        verb = "double_id" if m.group(1) else "click_id"
+        return {"kind": "lines", "lines": [f"{verb} {int(m.group(2))}"]}
+
+    m = _HOVER_ID_RE.match(step)
+    if m:
+        return {"kind": "lines", "lines": [f"hover_id {int(m.group(1))}"]}
+
+    # 6b. Grid cell click / double-click
     m = _CELL_RE.match(step)
     if m:
         verb = "double_cell" if m.group(1) else "click_cell"

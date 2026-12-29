@@ -64,7 +64,7 @@ $xaml = @"
       <TextBlock x:Name="StatusText"
                  FontSize="12" FontFamily="Segoe UI"
                  Foreground="#AA9BA5B4" Margin="2,6,0,0"
-                 Text="Ctrl+Alt+Space · Instant: open notepad; paste hi · Enter to run · Esc to hide"/>
+                 Text="Ctrl+Alt+Space · Instant: open notepad; type hi · Enter to run · Esc to hide"/>
     </StackPanel>
   </Border>
 </Window>
@@ -90,7 +90,7 @@ function Show-Bar([string]$hint = "") {
     $script:hideTimer.Stop()
     $inputBox.Text = ""
     if ($hint) { $statusText.Text = $hint }
-    else { $statusText.Text = "Ctrl+Alt+Space · Instant: open notepad; paste hi · Enter to run · Esc to hide" }
+    else { $statusText.Text = "Ctrl+Alt+Space · Instant: open notepad; type hi · Enter to run · Esc to hide" }
     $window.Show()
     $window.Activate() | Out-Null
     $inputBox.Focus() | Out-Null

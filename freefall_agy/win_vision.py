@@ -1,10 +1,12 @@
-"""Warm persistent Windows Vision worker: local OCR + UIA FocusedElement.
+"""Warm persistent Windows Vision worker: DPI-aware UIA tree + local OCR + FocusedElement.
 
-Uses built-in Windows 10/11 APIs (`Windows.Media.Ocr` and `UIAutomationClient`)
-inside a single long-lived PowerShell subprocess communicating via NDJSON lines.
+Uses built-in Windows 10/11 APIs (`Windows.Media.Ocr` and compiled C#
+`UIAutomationClient` BFS walker) inside a single long-lived PowerShell
+subprocess communicating via NDJSON lines.
 - Zero extra Python dependencies, zero network calls, zero API keys.
-- Cold start (~250 ms) is paid once (and can be pre-warmed in background).
-- Warm OCR on a 1280x720 lossless PNG runs in ~140-200 ms.
+- Enables Per-Monitor DPI Awareness at startup so UIA rects match physical pixels.
+- Supports single-IPC combined `vision` calls (UIA interactive elements + OCR + focus).
+- Cold start (~350 ms) is paid once (and can be pre-warmed in background).
 - Warm UIA `FocusedElement` query runs in ~15 ms.
 """
 
@@ -20,6 +22,8 @@ from pathlib import Path
 from typing import Any
 
 # PowerShell NDJSON worker script. Reads one JSON line per command on stdin:
+#   {"cmd":"vision","path":"...","hwnd":123,"max_nodes":120,"max_ms":700}
+#   {"cmd":"uia","hwnd":123,"max_nodes":120,"max_ms":700}
 #   {"cmd":"ocr","path":"..."}
 #   {"cmd":"focus"}
 #   {"cmd":"ping"}
@@ -30,8 +34,185 @@ $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+# CRITICAL: Set Per-Monitor DPI Awareness BEFORE touching UIAutomationClient
+# so BoundingRectangle reports physical pixels instead of virtualized DPI pixels.
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class FreefallDpiNative {
+    [DllImport("shcore.dll")]
+    public static extern int SetProcessDpiAwareness(int value);
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDPIAware();
+}
+"@
+try {
+    $null = [FreefallDpiNative]::SetProcessDpiAwareness(2)
+} catch {
+    try { $null = [FreefallDpiNative]::SetProcessDPIAware() } catch {}
+}
+
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -AssemblyName WindowsBase, UIAutomationClient, UIAutomationTypes
+Add-Type -ReferencedAssemblies WindowsBase, UIAutomationClient, UIAutomationTypes -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Automation;
+
+public static class UiaFastWalker {
+    public class Node {
+        public string role;
+        public string name;
+        public string auto_id;
+        public int x;
+        public int y;
+        public int w;
+        public int h;
+        public bool is_password;
+        public bool is_enabled;
+    }
+
+    private static int _inFlight = 0;
+
+    private static readonly Condition InteractiveCond = new AndCondition(
+        new PropertyCondition(AutomationElement.IsOffscreenProperty, false),
+        new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TreeItem),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Slider),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.SplitButton),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.DataItem)
+        )
+    );
+
+    private static string CleanLabel(string s, int maxLen) {
+        if (string.IsNullOrEmpty(s)) return "";
+        string c = s.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ').Trim();
+        return c.Length > maxLen ? c.Substring(0, maxLen) : c;
+    }
+
+    public static Task<List<Node>> StartWalk(long hwndVal, int maxNodes) {
+        if (hwndVal <= 0 || maxNodes <= 0) return Task.FromResult(new List<Node>());
+        if (Interlocked.CompareExchange(ref _inFlight, 1, 0) != 0) {
+            return Task.FromResult(new List<Node>());
+        }
+        return Task.Run(() => {
+            var list = new List<Node>();
+            try {
+                AutomationElement root;
+                try {
+                    root = AutomationElement.FromHandle(new IntPtr(hwndVal));
+                } catch {
+                    return list;
+                }
+                if (root == null) return list;
+
+                var cacheReq = new CacheRequest();
+                cacheReq.TreeScope = TreeScope.Element;
+                cacheReq.Add(AutomationElement.ControlTypeProperty);
+                cacheReq.Add(AutomationElement.NameProperty);
+                cacheReq.Add(AutomationElement.HelpTextProperty);
+                cacheReq.Add(AutomationElement.AutomationIdProperty);
+                cacheReq.Add(AutomationElement.BoundingRectangleProperty);
+                cacheReq.Add(AutomationElement.IsPasswordProperty);
+                cacheReq.Add(AutomationElement.IsEnabledProperty);
+
+                AutomationElementCollection found = null;
+                using (cacheReq.Activate()) {
+                    try {
+                        found = root.FindAll(TreeScope.Descendants, InteractiveCond);
+                    } catch {
+                        return list;
+                    }
+                }
+                if (found == null) return list;
+
+                for (int i = 0; i < found.Count && list.Count < maxNodes; i++) {
+                    try {
+                        var el = found[i];
+                        Rect r = Rect.Empty;
+                        try { r = el.Cached.BoundingRectangle; } catch {}
+                        if (r.IsEmpty
+                            || double.IsInfinity(r.X) || double.IsInfinity(r.Y)
+                            || double.IsInfinity(r.Width) || double.IsInfinity(r.Height)
+                            || double.IsNaN(r.X) || double.IsNaN(r.Y)
+                            || double.IsNaN(r.Width) || double.IsNaN(r.Height)
+                            || r.Width < 4 || r.Height < 4) {
+                            continue;
+                        }
+                        var ct = el.Cached.ControlType;
+                        int ctId = ct != null ? ct.Id : 0;
+                        string autoId = "";
+                        try { autoId = CleanLabel(el.Cached.AutomationId, 40); } catch {}
+                        if (ctId == ControlType.Document.Id && string.Equals(autoId, "RootWebArea", StringComparison.OrdinalIgnoreCase)) {
+                            continue;
+                        }
+                        bool isTextSurface = (ctId == ControlType.Edit.Id || ctId == ControlType.Document.Id);
+                        if (!isTextSurface && r.Width > 1800 && r.Height > 950) {
+                            continue;
+                        }
+                        string name = "";
+                        string help = "";
+                        try { name = CleanLabel(el.Cached.Name, 80); } catch {}
+                        try { help = CleanLabel(el.Cached.HelpText, 80); } catch {}
+                        string label = name.Length > 0 ? name : (help.Length > 0 ? help : autoId);
+                        bool keepUnlabeled = (ctId == ControlType.Button.Id
+                            || ctId == ControlType.SplitButton.Id
+                            || ctId == ControlType.Edit.Id
+                            || ctId == ControlType.Document.Id);
+                        if (label.Length == 0 && !keepUnlabeled) continue;
+
+                        bool isPw = false;
+                        bool isEn = true;
+                        try { isPw = el.Cached.IsPassword; } catch {}
+                        try { isEn = el.Cached.IsEnabled; } catch {}
+                        list.Add(new Node {
+                            role = ct != null ? ct.ProgrammaticName : "",
+                            name = label,
+                            auto_id = autoId,
+                            x = (int)Math.Round(r.X),
+                            y = (int)Math.Round(r.Y),
+                            w = (int)Math.Round(r.Width),
+                            h = (int)Math.Round(r.Height),
+                            is_password = isPw,
+                            is_enabled = isEn
+                        });
+                    } catch {}
+                }
+            } finally {
+                Interlocked.Exchange(ref _inFlight, 0);
+            }
+            return list;
+        });
+    }
+
+    public static List<Node> FinishWalk(Task<List<Node>> task, int waitMs) {
+        if (task == null) return new List<Node>();
+        try {
+            if (task.Wait(Math.Max(10, waitMs))) return task.Result;
+        } catch {}
+        return new List<Node>();
+    }
+
+    public static List<Node> WalkHwnd(long hwndVal, int maxNodes, int maxMs) {
+        return FinishWalk(StartWalk(hwndVal, maxNodes), Math.Max(100, maxMs));
+    }
+}
+"@
+
 $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
 $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
@@ -73,9 +254,40 @@ function Get-FocusInfo {
     }
 }
 
+function Run-Uia([long]$hwnd, [int]$maxNodes, [int]$maxMs) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    if ($hwnd -le 0) {
+        return @{ ok = $true; elements = @(); uia_ms = 0 }
+    }
+    try {
+        $nodes = [UiaFastWalker]::WalkHwnd($hwnd, $maxNodes, $maxMs)
+        $sw.Stop()
+        $out = New-Object System.Collections.ArrayList
+        foreach ($n in @($nodes)) {
+            [void]$out.Add(@{
+                role = [string]$n.role
+                name = [string]$n.name
+                auto_id = [string]$n.auto_id
+                x = [int]$n.x
+                y = [int]$n.y
+                w = [int]$n.w
+                h = [int]$n.h
+                is_password = [bool]$n.is_password
+                is_enabled = [bool]$n.is_enabled
+            })
+        }
+        return @{ ok = $true; elements = @($out); uia_ms = [int]$sw.ElapsedMilliseconds }
+    } catch {
+        $sw.Stop()
+        return @{ ok = $false; error = $_.Exception.Message; elements = @(); uia_ms = [int]$sw.ElapsedMilliseconds }
+    }
+}
+
 function Run-Ocr([string]$path) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     if ($null -eq $ocrEngine) {
-        return @{ ok = $false; error = 'Windows OCR engine unavailable for current user language'; lines = @() }
+        $sw.Stop()
+        return @{ ok = $false; error = 'Windows OCR engine unavailable for current user language'; lines = @(); ocr_ms = 0 }
     }
     $stream = $null
     try {
@@ -110,15 +322,90 @@ function Run-Ocr([string]$path) {
                 })
             }
         }
+        $sw.Stop()
         return @{
             ok = $true
             lines = @($outLines)
             focus = (Get-FocusInfo)
+            ocr_ms = [int]$sw.ElapsedMilliseconds
         }
     } catch {
-        return @{ ok = $false; error = $_.Exception.Message; lines = @() }
+        $sw.Stop()
+        return @{ ok = $false; error = $_.Exception.Message; lines = @(); ocr_ms = [int]$sw.ElapsedMilliseconds }
     } finally {
         if ($null -ne $stream) { $stream.Dispose() }
+    }
+}
+
+function Run-Vision([string]$path, [long]$hwnd, [int]$maxNodes, [int]$maxMs) {
+    # Overlap single-IPC UIA FindAll with OCR in parallel so UIA latency hides behind OCR.
+    $uiaTask = $null
+    $uiaSw = $null
+    $uiaError = $null
+    if ($hwnd -gt 0) {
+        try {
+            $uiaSw = [System.Diagnostics.Stopwatch]::StartNew()
+            $uiaTask = [UiaFastWalker]::StartWalk($hwnd, $maxNodes)
+        } catch {
+            $uiaError = $_.Exception.Message
+        }
+    }
+
+    $lines = @()
+    $ocrMs = 0
+    $ocrOk = $true
+    $ocrError = $null
+    $focus = $null
+    if ($path) {
+        $o = Run-Ocr $path
+        $lines = @($o.lines)
+        $ocrMs = [int]$o.ocr_ms
+        $ocrOk = [bool]$o.ok
+        if ($o.focus) { $focus = $o.focus }
+        if (-not $o.ok) { $ocrError = [string]$o.error }
+    } else {
+        $focus = Get-FocusInfo
+    }
+
+    $outEls = New-Object System.Collections.ArrayList
+    $uiaMs = 0
+    if ($null -ne $uiaTask) {
+        try {
+            $rem = [Math]::Max(80, $maxMs - [int]$uiaSw.ElapsedMilliseconds)
+            $nodes = [UiaFastWalker]::FinishWalk($uiaTask, $rem)
+            $uiaSw.Stop()
+            $uiaMs = [int]$uiaSw.ElapsedMilliseconds
+            foreach ($n in @($nodes)) {
+                [void]$outEls.Add(@{
+                    role = [string]$n.role
+                    name = [string]$n.name
+                    auto_id = [string]$n.auto_id
+                    x = [int]$n.x
+                    y = [int]$n.y
+                    w = [int]$n.w
+                    h = [int]$n.h
+                    is_password = [bool]$n.is_password
+                    is_enabled = [bool]$n.is_enabled
+                })
+            }
+        } catch {
+            if ($null -ne $uiaSw) { $uiaSw.Stop(); $uiaMs = [int]$uiaSw.ElapsedMilliseconds }
+            $uiaError = $_.Exception.Message
+        }
+    } elseif ($null -ne $uiaSw) {
+        $uiaSw.Stop()
+        $uiaMs = [int]$uiaSw.ElapsedMilliseconds
+    }
+
+    return @{
+        ok = $ocrOk
+        elements = @($outEls)
+        lines = @($lines)
+        focus = $focus
+        uia_ms = $uiaMs
+        ocr_ms = $ocrMs
+        error = $ocrError
+        uia_error = $uiaError
     }
 }
 
@@ -131,6 +418,19 @@ while ($running) {
     try {
         $req = $raw | ConvertFrom-Json
         switch ([string]$req.cmd) {
+            'vision' {
+                $mn = if ($req.max_nodes) { [int]$req.max_nodes } else { 120 }
+                $mm = if ($req.max_ms) { [int]$req.max_ms } else { 700 }
+                $hw = if ($req.hwnd) { [long]$req.hwnd } else { 0 }
+                $pt = if ($req.path) { [string]$req.path } else { '' }
+                $resp = Run-Vision $pt $hw $mn $mm
+            }
+            'uia' {
+                $mn = if ($req.max_nodes) { [int]$req.max_nodes } else { 120 }
+                $mm = if ($req.max_ms) { [int]$req.max_ms } else { 700 }
+                $hw = if ($req.hwnd) { [long]$req.hwnd } else { 0 }
+                $resp = Run-Uia $hw $mn $mm
+            }
             'ocr'   { $resp = Run-Ocr ([string]$req.path) }
             'focus' { $resp = Get-FocusInfo }
             'ping'  { $resp = @{ ok = $true; ready = ($null -ne $ocrEngine) } }
@@ -320,6 +620,25 @@ class WinVisionWorker:
 
     def ocr_image_file(self, image_path: str) -> dict[str, Any]:
         return self._call({"cmd": "ocr", "path": image_path})
+
+    def uia_tree(self, hwnd: int, *, max_nodes: int = 120, max_ms: int = 700) -> dict[str, Any]:
+        return self._call({"cmd": "uia", "hwnd": int(hwnd), "max_nodes": int(max_nodes), "max_ms": int(max_ms)})
+
+    def scan_fused(
+        self,
+        image_path: str,
+        hwnd: int,
+        *,
+        max_nodes: int = 120,
+        max_ms: int = 700,
+    ) -> dict[str, Any]:
+        return self._call({
+            "cmd": "vision",
+            "path": image_path,
+            "hwnd": int(hwnd),
+            "max_nodes": int(max_nodes),
+            "max_ms": int(max_ms),
+        })
 
     def focused_element(self) -> dict[str, Any]:
         return self._call({"cmd": "focus"})

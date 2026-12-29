@@ -71,13 +71,23 @@ def build_server(controller: SafeController | None = None) -> FastMCP:
     async def freefall_scan(
         monitor: int = 1,
         max_lines: int = 80,
+        max_elements: int = 100,
+        since_version: int | None = None,
         fresh: bool = False,
     ) -> dict[str, Any]:
-        """Fastest way to read the screen: local Windows OCR text + screenshot-pixel (x, y)
-        coordinates + live UIA focused element, with NO image offload (avoids an extra
-        read_file turn). Serves the warm RAM cache in <5 ms when unchanged (set fresh=true
-        to force a new scan)."""
-        return await asyncio.to_thread(_ctrl().scan_screen, monitor_index=monitor, max_lines=max_lines, fresh=fresh)
+        """Fastest way to read the screen: fuses Windows UIA interactive controls (icons,
+        buttons, inputs, tabs, links) with local Windows OCR text into 1-indexed elements
+        like '#1 [icon] Send (991,517)' in screenshot-pixel coords with NO image offload.
+        Pass since_version from a previous scan to receive only added/removed/moved diffs.
+        Serves the warm RAM cache in <5 ms when unchanged (set fresh=true to force scan)."""
+        return await asyncio.to_thread(
+            _ctrl().scan_screen,
+            monitor_index=monitor,
+            max_lines=max_lines,
+            max_elements=max_elements,
+            since_version=since_version,
+            fresh=fresh,
+        )
 
     @mcp.tool()
     async def freefall_quick(
@@ -101,29 +111,37 @@ def build_server(controller: SafeController | None = None) -> FastMCP:
         confirm_risky: bool = False,
         observe_after: bool = False,
         text_after: bool = False,
+        diff_after: bool = False,
         grid_after: bool = False,
         observe_wait_ms: int = 100,
     ):
         """Run up to 12 Freefall command lines in order through Freefall's SafetyGate.
-        Supports inline semantic verbs: 'focus "WhatsApp"', 'wait_text "Type a message" 1500',
-        'click_text "Gamers"', 'double_text "File"', 'click_cell D4', 'paste "lossless text"'
-        plus standard 'click X Y', 'double X Y', 'type "hello"', 'press ctrl+t', 'scroll X Y DX DY',
-        'drag X1 Y1 X2 Y2', 'wait MS'.
-        FASTEST LOOP: pass text_after=true to get compact OCR + coords + focus state in the
-        same call with NO image offload (skips read_file!). Pass observe_after=true (with optional
-        grid_after=true) when you need to visually inspect pixels/images."""
+        Supports fused element ID verbs from freefall_scan: 'click_id 12', 'double_id 12',
+        'hover_id 12' (with or without '#'), semantic verbs 'focus "WhatsApp"',
+        'wait_text "Type a message" 1500', 'click_text "IconOrText"', 'double_text "Item"',
+        'click_cell D4', clipboard-safe paced 'type "text"' (default), explicit 'paste "text"'
+        for huge/multi-line strings, plus standard 'click X Y', 'double X Y', 'press ctrl+t',
+        'scroll X Y DX DY', 'drag X1 Y1 X2 Y2', 'wait MS'.
+        FASTEST LOOP: pass diff_after=true to receive only added/removed/moved element diffs
+        since before the action (or text_after=true for a full fused scan, NO image offload)."""
+        pre_version = _ctrl()._state_version
         results = await _ctrl().execute_lines(lines, confirm_risky=confirm_risky)
-        if not observe_after and not text_after:
+        if not observe_after and not text_after and not diff_after:
             return results
         wait_ms = min(max(int(observe_wait_ms), 0), 3000)
         if wait_ms > 0:
             await asyncio.sleep(wait_ms / 1000.0)
-        if text_after and not observe_after:
-            scan = await asyncio.to_thread(_ctrl().scan_screen)
+        if (text_after or diff_after) and not observe_after:
+            if diff_after:
+                scan = await asyncio.to_thread(_ctrl().scan_screen, since_version=pre_version, fresh=True)
+            else:
+                scan = await asyncio.to_thread(_ctrl().scan_screen)
             return {"results": results, "scan": scan}
         frame, meta = await asyncio.to_thread(_ctrl().capture_frame, grid=grid_after)
         payload: dict[str, Any] = {"results": results, "observe": meta}
-        if text_after:
+        if diff_after:
+            payload["scan"] = await asyncio.to_thread(_ctrl().scan_screen, since_version=pre_version, fresh=True)
+        elif text_after:
             payload["scan"] = await asyncio.to_thread(_ctrl().scan_screen)
         return [
             TextContent(type="text", text=json.dumps(payload)),

@@ -19,6 +19,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from copy import deepcopy
 import ctypes
 import io
@@ -50,6 +51,14 @@ from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
 
+from .fusion import (
+    compute_element_diff,
+    find_element_by_id,
+    find_element_by_label,
+    format_elements_compact,
+    fuse_elements,
+    scale_uia_elements,
+)
 from .win_vision import (
     WinVisionWorker,
     find_ocr_match,
@@ -70,6 +79,7 @@ _INLINE_WAIT_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_CELL_RE = re.compile(r'^\s*(click_cell|double_cell|move_cell)\s+([A-Za-z])(\d+)\s*$', re.IGNORECASE)
+_INLINE_ID_RE = re.compile(r'^\s*(click_id|double_id|hover_id)\s+#?(\d+)\s*$', re.IGNORECASE)
 _INLINE_PASTE_RE = re.compile(r'^\s*paste\s+(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\')\s*$', re.IGNORECASE)
 _PID_EXE_TTL_S = 3.0
 GRID_COLS = 12
@@ -92,10 +102,10 @@ SENSITIVE_EXACT_TITLES = frozenset({
 
 
 class FastWindowsBackend(WindowsBackend):
-    """WindowsBackend subclass that batches Unicode typing via SendInput (near-instant)."""
+    """WindowsBackend subclass with lossless paced batched Unicode typing via SendInput."""
 
-    batch_chars = 64
-    batch_gap_s = 0.0
+    batch_chars = 8
+    batch_gap_s = 0.008
 
     def post(self, e: Any) -> None:
         if e.kind != "unicode":
@@ -554,7 +564,7 @@ class SafeController:
         active_grace_s: float = 0.25,
         auto_resume_s: float | None = 2.0,
         enable_cache: bool | None = None,
-        cache_interval_s: float = 0.35,
+        cache_interval_s: float = 0.25,
         cache_max_age_s: float = 1.5,
     ) -> None:
         self.mode: Mode = mode
@@ -582,13 +592,14 @@ class SafeController:
         self._pause_at: float | None = None
         self._last_frame: Frame | None = None
         self._last_ocr_lines: list[dict[str, Any]] = []
+        self._last_elements: list[dict[str, Any]] = []
         self._frame_seq = 0
         self._acting = False
         self._acting_until = 0.0
         self._mouse_anchor: tuple[int, int] | None = None
         self._sct_local = threading.local()
         self._sct_instances: list[Any] = []
-        # Zero-wait RAM screen + OCR cache state
+        # Zero-wait RAM screen + fused UIA/OCR cache state
         self._cache_interval_s = cache_interval_s
         self._cache_max_age_s = cache_max_age_s
         self._cache_lock = threading.Lock()
@@ -596,8 +607,11 @@ class SafeController:
         self._cached_frame_meta: dict[str, Any] | None = None
         self._cached_frame_ts: float = 0.0
         self._cached_scan: dict[str, Any] | None = None
+        self._cached_elements: list[dict[str, Any]] = []
         self._cached_ocr_lines: list[dict[str, Any]] = []
         self._cached_scan_ts: float = 0.0
+        self._state_version: int = 0
+        self._state_history: deque[tuple[int, int, list[dict[str, Any]]]] = deque(maxlen=12)
         self._last_thumb_bytes: bytes | None = None
         self._last_fg_hwnd: int = 0
         self._watcher_stop = threading.Event()
@@ -637,12 +651,179 @@ class SafeController:
         self._hook_started = False
 
     def invalidate_cache(self) -> None:
-        """Mark cached screen frame and OCR index stale so next read refreshes."""
+        """Mark cached screen frame and fused scan stale so next read refreshes.
+
+        Preserves `_state_history` so `since_version` diffs continue to work across actions.
+        """
         with self._cache_lock:
             self._cached_frame_ts = 0.0
             self._cached_scan_ts = 0.0
             self._last_thumb_bytes = None
         self._last_ocr_lines = []
+        self._last_elements = []
+
+    def _extract_fused_scan(
+        self,
+        img: Any,
+        mon: dict[str, int],
+        windows: list[WindowInfo],
+        fg: WindowInfo | None,
+        dst_w: int,
+        dst_h: int,
+        *,
+        ocr_edge: int = OCR_LONG_EDGE,
+        max_elements: int = 100,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None, str | None, dict[str, Any]]:
+        """Run combined UIA interactive tree walk + OCR and fuse into 1-indexed elements."""
+        from PIL import Image
+
+        orig_w, orig_h = img.size
+        if max(orig_w, orig_h) > ocr_edge:
+            o_scale = ocr_edge / float(max(orig_w, orig_h))
+            ocr_img = img.resize(
+                (max(1, int(orig_w * o_scale)), max(1, int(orig_h * o_scale))),
+                Image.Resampling.BILINEAR,
+            )
+        else:
+            ocr_img = img
+        ocr_w, ocr_h = ocr_img.size
+
+        raw_uia: list[dict[str, Any]] = []
+        raw_lines: list[dict[str, Any]] = []
+        focus_info: dict[str, Any] | None = None
+        ocr_error: str | None = None
+        uia_ms = 0
+        ocr_ms = 0
+        uia_error: str | None = None
+
+        if self._vision is None:
+            ocr_error = "vision worker unavailable"
+        else:
+            # Never inspect UI Automation trees on sensitive password managers.
+            fg_hwnd = 0 if (fg is None or fg.sensitive) else int(fg.hwnd)
+            fd, tmp_path = tempfile.mkstemp(prefix="freefall_ocr_", suffix=".png")
+            os.close(fd)
+            try:
+                ocr_img.save(tmp_path, format="PNG", compress_level=1)
+                if hasattr(self._vision, "scan_fused"):
+                    resp = self._vision.scan_fused(tmp_path, fg_hwnd)
+                else:
+                    resp = self._vision.ocr_image_file(tmp_path)
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+            raw_uia = list(resp.get("elements") or [])
+            uia_ms = int(resp.get("uia_ms") or 0)
+            ocr_ms = int(resp.get("ocr_ms") or 0)
+            if resp.get("uia_error"):
+                uia_error = str(resp.get("uia_error"))
+            focus_info = resp.get("focus") if isinstance(resp.get("focus"), dict) else None
+            if resp.get("ok"):
+                raw_lines = list(resp.get("lines") or [])
+            else:
+                ocr_error = str(resp.get("error") or "OCR failed")
+
+        sensitive_rects = [(w.left, w.top, w.right, w.bottom) for w in windows if w.sensitive]
+        uia_scaled = scale_uia_elements(
+            raw_uia,
+            mon_left=int(mon["left"]),
+            mon_top=int(mon["top"]),
+            orig_w=orig_w,
+            orig_h=orig_h,
+            dst_w=dst_w,
+            dst_h=dst_h,
+            sensitive_rects=sensitive_rects,
+        )
+        ocr_scaled = scale_ocr_lines(raw_lines, ocr_w, ocr_h, dst_w, dst_h)
+        fused = fuse_elements(uia_scaled, ocr_scaled, max_elements=max_elements)
+        stats: dict[str, Any] = {
+            "uia_count": len(uia_scaled),
+            "ocr_count": len(ocr_scaled),
+            "uia_ms": uia_ms,
+            "ocr_ms": ocr_ms,
+        }
+        if uia_error:
+            stats["uia_error"] = uia_error
+        return fused, ocr_scaled, focus_info, ocr_error, stats
+
+    def _record_fused_state(self, fg_hwnd: int, fused: list[dict[str, Any]]) -> int:
+        with self._cache_lock:
+            if not self._state_history:
+                self._state_version += 1
+                self._state_history.append((self._state_version, fg_hwnd, fused))
+                return self._state_version
+            prev_ver, prev_hwnd, prev_els = self._state_history[-1]
+            diff = compute_element_diff(prev_els, fused)
+            if fg_hwnd != prev_hwnd or diff["changed"]:
+                self._state_version += 1
+                self._state_history.append((self._state_version, fg_hwnd, fused))
+                return self._state_version
+            return prev_ver
+
+    def _build_diff_payload(
+        self,
+        base_payload: dict[str, Any],
+        curr_elements: list[dict[str, Any]],
+        curr_version: int,
+        since_version: int | None,
+        *,
+        max_elements: int,
+    ) -> dict[str, Any]:
+        if since_version is None or since_version <= 0:
+            return {
+                **base_payload,
+                "state_version": curr_version,
+                "diff_mode": False,
+                "element_count": len(curr_elements),
+                "elements": format_elements_compact(curr_elements[:max_elements]),
+            }
+        prev_elements: list[dict[str, Any]] | None = None
+        with self._cache_lock:
+            for ver, _hwnd, els in self._state_history:
+                if ver == since_version:
+                    prev_elements = els
+                    break
+        if prev_elements is None:
+            return {
+                **base_payload,
+                "state_version": curr_version,
+                "diff_mode": False,
+                "element_count": len(curr_elements),
+                "elements": format_elements_compact(curr_elements[:max_elements]),
+            }
+        if since_version == curr_version:
+            return {
+                **base_payload,
+                "state_version": curr_version,
+                "from_version": since_version,
+                "diff_mode": True,
+                "changed": False,
+                "added": [],
+                "removed": [],
+                "moved": [],
+                "unchanged_count": len(curr_elements),
+                "element_count": len(curr_elements),
+            }
+        diff = compute_element_diff(prev_elements, curr_elements)
+        delta = len(diff["added"]) + len(diff["removed"]) + len(diff["moved"])
+        if delta <= max(8, int(0.7 * max(1, len(curr_elements)))):
+            return {
+                **base_payload,
+                "state_version": curr_version,
+                "from_version": since_version,
+                "diff_mode": True,
+                **diff,
+                "element_count": len(curr_elements),
+            }
+        return {
+            **base_payload,
+            "state_version": curr_version,
+            "diff_mode": False,
+            "element_count": len(curr_elements),
+            "elements": format_elements_compact(curr_elements[:max_elements]),
+        }
 
     def start_watcher(self) -> None:
         if sys.platform != "win32":
@@ -671,7 +852,7 @@ class SafeController:
         while not self._watcher_stop.is_set():
             try:
                 if not self._acting and not self.killswitch.stopped:
-                    img, mon, _windows, fg, masked = self._grab_sanitized_image(monitor_index=1)
+                    img, mon, windows, fg, masked = self._grab_sanitized_image(monitor_index=1)
                     thumb = img.convert("L").resize((64, 36), Image.Resampling.NEAREST).tobytes()
                     fg_hwnd = fg.hwnd if fg is not None else 0
                     with self._cache_lock:
@@ -740,46 +921,31 @@ class SafeController:
                         self._last_frame = frame
 
                         if self._vision is not None and not self._watcher_stop.is_set() and not self._acting:
-                            if max(orig_w, orig_h) > OCR_LONG_EDGE:
-                                o_scale = OCR_LONG_EDGE / float(max(orig_w, orig_h))
-                                ocr_img = img.resize(
-                                    (max(1, int(orig_w * o_scale)), max(1, int(orig_h * o_scale))),
-                                    Image.Resampling.BILINEAR,
-                                )
-                            else:
-                                ocr_img = img
-                            ocr_w, ocr_h = ocr_img.size
-                            raw_lines: list[dict[str, Any]] = []
-                            focus_info: dict[str, Any] | None = None
-                            ocr_error: str | None = None
-                            fd, tmp_path = tempfile.mkstemp(prefix="freefall_ocr_", suffix=".png")
-                            os.close(fd)
-                            try:
-                                ocr_img.save(tmp_path, format="PNG", compress_level=1)
-                                resp = self._vision.ocr_image_file(tmp_path)
-                            finally:
-                                try:
-                                    os.unlink(tmp_path)
-                                except Exception:
-                                    pass
-                            if resp.get("ok"):
-                                raw_lines = list(resp.get("lines") or [])
-                                focus_info = resp.get("focus") if isinstance(resp.get("focus"), dict) else None
-                            else:
-                                ocr_error = str(resp.get("error") or "OCR failed")
-                            scaled = scale_ocr_lines(raw_lines, ocr_w, ocr_h, dst_w, dst_h)
-                            compact = [{"text": ln["text"], "x": ln["x"], "y": ln["y"]} for ln in scaled]
+                            fused, scaled, focus_info, ocr_error, stats = self._extract_fused_scan(
+                                img,
+                                mon,
+                                windows,
+                                fg,
+                                dst_w,
+                                dst_h,
+                                ocr_edge=OCR_LONG_EDGE,
+                                max_elements=100,
+                            )
+                            state_ver = self._record_fused_state(fg_hwnd, fused)
                             scan_payload = {
                                 **base_meta,
                                 "focused_element": focus_info,
+                                "state_version": state_ver,
                                 "ocr_total_lines": len(scaled),
-                                "ocr_lines": compact,
                                 "ocr_error": ocr_error,
+                                **stats,
                             }
                             with self._cache_lock:
                                 self._cached_scan = scan_payload
+                                self._cached_elements = fused
                                 self._cached_ocr_lines = scaled
                                 self._cached_scan_ts = time.monotonic()
+                            self._last_elements = fused
                             self._last_ocr_lines = scaled
                     else:
                         with self._cache_lock:
@@ -936,6 +1102,8 @@ class SafeController:
             "hook_error": self.monitor.error,
             "user_idle_s": None if idle == float("inf") else round(idle, 2),
             "frame_seq": self._frame_seq,
+            "state_version": self._state_version,
+            "cached_elements_count": len(self._cached_elements),
             "cache_active": bool(self._watcher_thread is not None and self._watcher_thread.is_alive()),
         }
 
@@ -1059,12 +1227,15 @@ class SafeController:
         coord_edge: int = MAX_LONG_EDGE,
         ocr_edge: int = OCR_LONG_EDGE,
         max_lines: int = 80,
+        max_elements: int = 100,
+        since_version: int | None = None,
+        include_ocr_lines: bool = False,
         fresh: bool = False,
     ) -> dict[str, Any]:
-        """Fast local text+coord scan via Windows.Media.Ocr + UIA FocusedElement.
+        """Fast local fused scan via UIA interactive tree + Windows.Media.Ocr + FocusedElement.
 
-        Returns compact screenshot-pixel coordinates with NO image offload, saving an
-        entire `read_file` LLM round-trip on every observation.
+        Returns compact 1-indexed `#id [role] label (x,y)` elements (or diffs since `since_version`)
+        in screenshot-pixel coordinates with NO image offload.
         """
         if (
             not fresh
@@ -1075,25 +1246,39 @@ class SafeController:
             now = time.monotonic()
             with self._cache_lock:
                 c_scan = self._cached_scan
+                c_elements = self._cached_elements
                 c_lines = self._cached_ocr_lines
                 c_ts = self._cached_scan_ts
+                c_ver = self._state_version
                 c_frame = self._cached_frame
             if c_scan is not None and c_ts > 0.0 and (now - c_ts) <= self._cache_max_age_s:
                 if c_frame is not None:
                     self._last_frame = c_frame
                 if c_lines:
                     self._last_ocr_lines = c_lines
-                return {
+                self._last_elements = c_elements
+                base_out = {
                     **c_scan,
                     **self.status(),
-                    "ocr_lines": list(c_scan.get("ocr_lines") or [])[:max_lines],
                     "cached": True,
                     "cache_age_ms": round((now - c_ts) * 1000.0, 1),
                 }
+                if include_ocr_lines and "ocr_lines" not in base_out:
+                    base_out["ocr_lines"] = [
+                        {"text": ln["text"], "x": ln["x"], "y": ln["y"]}
+                        for ln in c_lines[:max_lines]
+                    ]
+                elif "ocr_lines" in base_out:
+                    base_out["ocr_lines"] = list(base_out.get("ocr_lines") or [])[:max_lines]
+                return self._build_diff_payload(
+                    base_out,
+                    c_elements,
+                    c_ver,
+                    since_version,
+                    max_elements=max_elements,
+                )
 
-        from PIL import Image
-
-        img, mon, _windows, fg, masked = self._grab_sanitized_image(monitor_index=monitor_index)
+        img, mon, windows, fg, masked = self._grab_sanitized_image(monitor_index=monitor_index)
         orig_w, orig_h = img.size
 
         # Target coordinate space matches `capture_frame()` (default 1024x576).
@@ -1104,14 +1289,6 @@ class SafeController:
         else:
             dst_w, dst_h = orig_w, orig_h
 
-        # Fast 1280x720 lossless PNG gives ~4x faster & cleaner OCR than JPEG.
-        if max(orig_w, orig_h) > ocr_edge:
-            o_scale = ocr_edge / float(max(orig_w, orig_h))
-            ocr_img = img.resize((max(1, int(orig_w * o_scale)), max(1, int(orig_h * o_scale))), Image.Resampling.BILINEAR)
-        else:
-            ocr_img = img
-
-        ocr_w, ocr_h = ocr_img.size
         idx = mon["idx"]
         geom = DisplayGeometry(
             display_id=idx,
@@ -1134,37 +1311,22 @@ class SafeController:
         )
         self._last_frame = frame
 
-        raw_lines: list[dict[str, Any]] = []
-        focus_info: dict[str, Any] | None = None
-        ocr_error: str | None = None
-
-        if self._vision is None:
-            ocr_error = "vision worker unavailable"
-        else:
-            fd, tmp_path = tempfile.mkstemp(prefix="freefall_ocr_", suffix=".png")
-            os.close(fd)
-            try:
-                ocr_img.save(tmp_path, format="PNG", compress_level=1)
-                resp = self._vision.ocr_image_file(tmp_path)
-            finally:
-                try:
-                    os.unlink(tmp_path)
-                except Exception:
-                    pass
-            if resp.get("ok"):
-                raw_lines = list(resp.get("lines") or [])
-                focus_info = resp.get("focus") if isinstance(resp.get("focus"), dict) else None
-            else:
-                ocr_error = str(resp.get("error") or "OCR failed")
-
-        scaled = scale_ocr_lines(raw_lines, ocr_w, ocr_h, dst_w, dst_h)
+        fused, scaled, focus_info, ocr_error, stats = self._extract_fused_scan(
+            img,
+            mon,
+            windows,
+            fg,
+            dst_w,
+            dst_h,
+            ocr_edge=ocr_edge,
+            max_elements=max(max_elements, 100),
+        )
+        fg_hwnd = fg.hwnd if fg is not None else 0
+        state_ver = self._record_fused_state(fg_hwnd, fused)
+        self._last_elements = fused
         self._last_ocr_lines = scaled
-        compact = [
-            {"text": ln["text"], "x": ln["x"], "y": ln["y"]}
-            for ln in scaled[:max_lines]
-        ]
-        return {
-            **self.status(),
+
+        base_meta = {
             "seq": frame.seq,
             "width": dst_w,
             "height": dst_h,
@@ -1176,11 +1338,35 @@ class SafeController:
             "masked_sensitive_windows": masked,
             "active_window": fg.to_dict() if fg else None,
             "focused_element": focus_info,
+            "state_version": state_ver,
             "ocr_total_lines": len(scaled),
-            "ocr_lines": compact,
             "ocr_error": ocr_error,
+            **stats,
+        }
+        if monitor_index == 1 and coord_edge == MAX_LONG_EDGE and ocr_edge == OCR_LONG_EDGE:
+            with self._cache_lock:
+                self._cached_scan = dict(base_meta)
+                self._cached_elements = fused
+                self._cached_ocr_lines = scaled
+                self._cached_scan_ts = time.monotonic()
+
+        base_out = {
+            **base_meta,
+            **self.status(),
             "cached": False,
         }
+        if include_ocr_lines:
+            base_out["ocr_lines"] = [
+                {"text": ln["text"], "x": ln["x"], "y": ln["y"]}
+                for ln in scaled[:max_lines]
+            ]
+        return self._build_diff_payload(
+            base_out,
+            fused,
+            state_ver,
+            since_version,
+            max_elements=max_elements,
+        )
 
     def _safe_focus_targets(self) -> tuple[dict[str, Any], ...]:
         """Query live UIA focused element and map it to Freefall SafetyGate's element dict."""
@@ -1259,6 +1445,7 @@ class SafeController:
             }]
 
         active_frame = frame or self._last_frame
+        batch_elements = list(self._last_elements)
         windows = self._window_lister()
         fg = self._foreground_getter(windows)
 
@@ -1300,12 +1487,13 @@ class SafeController:
                     })
                     if not fres.get("ok"):
                         break
+                    batch_elements = []
                     if self.mode == "safe-live":
                         windows = self._window_lister()
                         fg = self._foreground_getter(windows)
                     continue
 
-                # Inline `wait_text "query" [timeout_ms]` verb: poll local OCR until text appears.
+                # Inline `wait_text "query" [timeout_ms]` verb: poll fused UIA+OCR until found.
                 wait_text_match = _INLINE_WAIT_TEXT_RE.match(raw_line)
                 if wait_text_match:
                     query = (wait_text_match.group(1) or wait_text_match.group(2) or "").strip()
@@ -1315,7 +1503,8 @@ class SafeController:
                     while True:
                         await asyncio.to_thread(self.scan_screen)
                         active_frame = self._last_frame
-                        hit_ln = find_ocr_match(self._last_ocr_lines, query)
+                        batch_elements = list(self._last_elements)
+                        hit_ln = find_element_by_label(batch_elements, query) or find_ocr_match(self._last_ocr_lines, query)
                         if hit_ln is not None or time.monotonic() >= deadline or self.killswitch.stopped:
                             break
                         await asyncio.sleep(0.08)
@@ -1337,16 +1526,18 @@ class SafeController:
                     })
                     continue
 
-                # Inline `click_text "query"` / `double_text "query"` verb: OCR locate & click.
+                # Inline `click_text "query"` / `double_text "query"` verb: fused UIA+OCR locate & click.
                 click_text_match = _INLINE_CLICK_TEXT_RE.match(raw_line)
+                id_match = _INLINE_ID_RE.match(raw_line) if not click_text_match else None
                 if click_text_match:
                     verb_name = click_text_match.group(1).lower()
                     query = (click_text_match.group(2) or click_text_match.group(3) or "").strip()
-                    hit_ln = find_ocr_match(self._last_ocr_lines, query)
+                    hit_ln = find_element_by_label(batch_elements, query) or find_ocr_match(self._last_ocr_lines, query)
                     if hit_ln is None:
                         await asyncio.to_thread(self.scan_screen)
                         active_frame = self._last_frame
-                        hit_ln = find_ocr_match(self._last_ocr_lines, query)
+                        batch_elements = list(self._last_elements)
+                        hit_ln = find_element_by_label(batch_elements, query) or find_ocr_match(self._last_ocr_lines, query)
                     if hit_ln is None:
                         results.append({
                             "line": raw_line,
@@ -1359,6 +1550,28 @@ class SafeController:
                     # Rewrite to standard coordinate click/double so SafetyGate & Executor run normally.
                     coord_verb = "double" if verb_name == "double_text" else "click"
                     raw_line_for_parse = f"{coord_verb} {hit_ln['x']} {hit_ln['y']}"
+                elif id_match:
+                    if active_frame is None:
+                        results.append({
+                            "line": raw_line,
+                            "ok": False,
+                            "error": "no screen frame yet; call freefall_scan first",
+                        })
+                        break
+                    id_verb = id_match.group(1).lower()
+                    elem_id = int(id_match.group(2))
+                    hit_el = find_element_by_id(batch_elements, elem_id)
+                    if hit_el is None:
+                        results.append({
+                            "line": raw_line,
+                            "ok": False,
+                            "mode": self.mode,
+                            "action": id_verb,
+                            "error": f"element #{elem_id} not found in current scan (have {len(batch_elements)}); call freefall_scan first",
+                        })
+                        break
+                    coord_verb = "double" if id_verb == "double_id" else "move" if id_verb == "hover_id" else "click"
+                    raw_line_for_parse = f"{coord_verb} {hit_el['x']} {hit_el['y']}"
                 else:
                     # Inline `click_cell D4` / `double_cell D4` / `move_cell D4` verb.
                     cell_match = _INLINE_CELL_RE.match(raw_line)
