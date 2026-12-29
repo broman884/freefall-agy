@@ -210,8 +210,6 @@ class AgyProvider:
             "text",
             "--disable-slash-commands",
             "--sandbox",
-            "--mode",
-            "plan",
         ]
         if self.model:
             cmd.extend(["--model", self.model])

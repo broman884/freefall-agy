@@ -101,8 +101,9 @@ class TestAgyProvider(unittest.TestCase):
         prov = agy_provider.AgyProvider(model="demo", effort="low", agy_bin="C:\\fake\\agy.exe")
         cmd = prov._command("C:\\fake\\agy.exe", "say hi", "C:\\tmp\\dir")
         print_idx = cmd.index("--print")
-        for flag in ("--mode", "plan", "--sandbox", "--disable-slash-commands", "--output-format", "text", "--add-dir"):
+        for flag in ("--sandbox", "--disable-slash-commands", "--output-format", "text", "--add-dir"):
             self.assertLess(cmd.index(flag), print_idx)
+        self.assertNotIn("--mode", cmd)
         self.assertEqual(cmd[print_idx + 1], "say hi")
 
         captured: dict[str, object] = {}
@@ -431,12 +432,11 @@ class TestSafeController(unittest.TestCase):
         backend._dispatch = lambda inputs: dispatched.append(len(inputs))  # type: ignore[method-assign]
 
         backend.post(OSEvent("unicode", text="a" * 40 + "\n" + "b" * 10))
-        # 40 chars / 24 = 2 batches (24 + 16) + 1 newline + 1 batch for 10 chars = 4 dispatches
-        self.assertEqual(len(dispatched), 4)
-        self.assertEqual(dispatched[0], 48)  # 24 chars * (down + up)
-        self.assertEqual(dispatched[1], 32)  # remaining 16 chars * 2
-        self.assertEqual(dispatched[2], 2)   # return down+up
-        self.assertEqual(dispatched[3], 20)  # 10 chars * 2
+        # With batch_chars=64: 40 chars (1 batch) + 1 newline + 10 chars (1 batch) = 3 dispatches
+        self.assertEqual(len(dispatched), 3)
+        self.assertEqual(dispatched[0], 80)  # 40 chars * (down + up)
+        self.assertEqual(dispatched[1], 2)   # return down+up
+        self.assertEqual(dispatched[2], 20)  # 10 chars * 2
 
     def test_mouse_jitter_below_threshold_ignored_above_threshold_pauses(self) -> None:
         pos = [500, 500]
@@ -631,6 +631,209 @@ class TestSafeController(unittest.TestCase):
             content2 = res2[0] if isinstance(res2, tuple) else res2
             self.assertTrue(all(c.type == "text" for c in content2))
             self.assertIn('"scan"', content2[0].text)
+
+        asyncio.run(_run())
+
+    def test_labeled_grid_and_click_cell_verb(self) -> None:
+        from PIL import Image
+        from freefall_agy.safe_controller import cell_to_coords, draw_labeled_grid
+
+        cx, cy = cell_to_coords("A", 1, 1200, 800, cols=12, rows=8)
+        self.assertEqual((cx, cy), (50, 50))
+        with self.assertRaises(ValueError):
+            cell_to_coords("Z", 1, 1200, 800, cols=12, rows=8)
+
+        img = Image.new("RGB", (1024, 576), (30, 30, 30))
+        draw_labeled_grid(img)  # smoke test Pillow drawing
+
+        async def _run():
+            ctrl, backend = self._make_ctrl(mode="safe-live")
+            res = await ctrl.execute_lines(["click_cell A1"], frame=_dummy_frame())
+            self.assertTrue(res[0]["ok"])
+            self.assertGreater(len(backend.events), 0)
+
+        asyncio.run(_run())
+
+    def test_paste_verb_validates_safety_and_dispatches_ctrl_v(self) -> None:
+        class _FakeEditVision:
+            def focused_element(self):
+                return {"ok": True, "role": "ControlType.Edit", "name": "Editor", "is_password": False}
+
+        async def _run():
+            ctrl, backend = self._make_ctrl(mode="safe-live")
+            ctrl._vision = _FakeEditVision()
+            pasted: list[str] = []
+            with patch("freefall_agy.safe_controller._set_clipboard_text_win32", side_effect=pasted.append):
+                res = await ctrl.execute_lines(['paste "Hello World 🚀"'], frame=_dummy_frame())
+            self.assertTrue(res[0]["ok"], res[0])
+            self.assertEqual(pasted, ["Hello World 🚀"])
+            # Ctrl+V produces 4 key events (ctrl down, v down, v up, ctrl up) — zero slow char-by-char events
+            self.assertEqual(len(backend.events), 4)
+
+            # Multiline paste triggers SafetyGate confirmation unless confirm_risky=True
+            pasted.clear()
+            with patch("freefall_agy.safe_controller._set_clipboard_text_win32", side_effect=pasted.append):
+                res_ml = await ctrl.execute_lines([r'paste "Line 1\nLine 2 🚀"'], frame=_dummy_frame())
+                self.assertFalse(res_ml[0]["ok"])
+                self.assertEqual(res_ml[0]["safety"], "confirm")
+                res_ml_ok = await ctrl.execute_lines(
+                    [r'paste "Line 1\nLine 2 🚀"'],
+                    confirm_risky=True,
+                    frame=_dummy_frame(),
+                )
+            self.assertTrue(res_ml_ok[0]["ok"], res_ml_ok[0])
+            self.assertEqual(pasted, ["Line 1\nLine 2 🚀"])
+
+            # Dangerous shell text must still be denied by SafetyGate even via paste!
+            with patch("freefall_agy.safe_controller._set_clipboard_text_win32", side_effect=pasted.append):
+                res_bad = await ctrl.execute_lines(['paste "rm -rf /"'], frame=_dummy_frame())
+            self.assertFalse(res_bad[0]["ok"])
+            self.assertEqual(res_bad[0]["safety"], "deny")
+
+        asyncio.run(_run())
+
+    def test_thumb_diff_detects_static_vs_changed(self) -> None:
+        from freefall_agy.safe_controller import _thumb_diff
+
+        a = bytes([10] * 64)
+        b = bytes([10] * 64)
+        c = bytes([50] * 64)
+        self.assertEqual(_thumb_diff(a, b), 0.0)
+        self.assertGreater(_thumb_diff(a, c), 1.5)
+        self.assertEqual(_thumb_diff(None, a), 255.0)
+        self.assertEqual(_thumb_diff(a, bytes([10] * 10)), 255.0)
+
+    def test_ram_cache_hit_and_invalidation_on_action(self) -> None:
+        import time as _t
+
+        ctrl, _backend = self._make_ctrl(mode="safe-live")
+        frame = _dummy_frame()
+        now = _t.monotonic()
+        ctrl._cached_frame = frame
+        ctrl._cached_frame_meta = {"seq": 1, "width": 1280, "height": 720, "coord_space": "screenshot_pixels"}
+        ctrl._cached_frame_ts = now
+        ctrl._cached_scan = {
+            "seq": 1,
+            "width": 1280,
+            "height": 720,
+            "coord_space": "screenshot_pixels",
+            "ocr_lines": [{"text": "Cached", "x": 10, "y": 20}],
+            "ocr_total_lines": 1,
+        }
+        ctrl._cached_ocr_lines = [{"text": "Cached", "x": 10, "y": 20}]
+        ctrl._cached_scan_ts = now
+
+        def _boom(*_a, **_kw):
+            raise AssertionError("_grab_sanitized_image must not be called on a cache hit!")
+
+        ctrl._grab_sanitized_image = _boom  # type: ignore[method-assign]
+
+        f_out, m_out = ctrl.capture_frame()
+        self.assertIs(f_out, frame)
+        self.assertTrue(m_out["cached"])
+
+        s_out = ctrl.scan_screen()
+        self.assertTrue(s_out["cached"])
+        self.assertEqual(s_out["ocr_lines"][0]["text"], "Cached")
+
+        # fresh=True MUST bypass cache
+        with self.assertRaises(AssertionError):
+            ctrl.capture_frame(fresh=True)
+
+        # Executing a live action MUST invalidate both frame and scan caches
+        async def _run():
+            res = await ctrl.execute_lines(["click 100 100"], frame=frame)
+            self.assertTrue(res[0]["ok"])
+
+        asyncio.run(_run())
+        self.assertEqual(ctrl._cached_frame_ts, 0.0)
+        self.assertEqual(ctrl._cached_scan_ts, 0.0)
+
+    def test_instant_engine_parses_single_and_chained_commands(self) -> None:
+        from freefall_agy.instant_engine import parse_instant
+
+        s1 = parse_instant("open notepad; paste hello world")
+        self.assertIsNotNone(s1)
+        assert s1 is not None
+        self.assertEqual(s1[0]["kind"], "launch")
+        self.assertEqual(s1[0]["target"], "notepad.exe")
+        self.assertEqual(s1[1], {"kind": "lines", "lines": ['paste "hello world"']})
+
+        self.assertEqual(parse_instant("focus whatsapp"), [{"kind": "lines", "lines": ['focus "whatsapp"']}])
+        self.assertEqual(parse_instant("click Gamers"), [{"kind": "lines", "lines": ['click_text "Gamers"']}])
+        self.assertEqual(parse_instant("click cell D4"), [{"kind": "lines", "lines": ["click_cell D4"]}])
+        self.assertEqual(parse_instant("next tab"), [{"kind": "lines", "lines": ["press ctrl+tab"]}])
+        self.assertEqual(parse_instant("close tab"), [{"kind": "lines", "lines": ["press ctrl+w"]}])
+        self.assertEqual(parse_instant("press ctrl+s"), [{"kind": "lines", "lines": ["press control+s"]}])
+        sd = parse_instant("scroll down 5")
+        self.assertIsNotNone(sd)
+        assert sd is not None
+        self.assertTrue(sd[0]["lines"][0].startswith("scroll "))
+
+        # Complex LLM tasks must return None so they fall through to AI
+        self.assertIsNone(parse_instant("open notepad and write a poem about cats"))
+        self.assertIsNone(parse_instant("reply to my friend with a joke"))
+
+    def test_run_instant_executes_and_respects_safety_gate(self) -> None:
+        from freefall_agy.instant_engine import run_instant
+
+        class _FakeEditVision:
+            def focused_element(self):
+                return {"ok": True, "role": "ControlType.Edit", "name": "Editor", "is_password": False}
+
+        async def _run():
+            # Unmatched phrase returns matched=False
+            ctrl, _ = self._make_ctrl(mode="dry-run")
+            miss = await run_instant(ctrl, "write a haiku about clouds")
+            self.assertFalse(miss["matched"])
+            self.assertFalse(miss["ok"])
+
+            # Dry-run open notepad; paste hello
+            res_dry = await run_instant(ctrl, "open notepad; paste hello")
+            self.assertTrue(res_dry["matched"])
+            self.assertTrue(res_dry["ok"], res_dry)
+
+            # Safe-live launch + paste calls launcher and clipboard helper
+            launched: list[str] = []
+            pasted: list[str] = []
+            ctrl_live, backend_live = self._make_ctrl(mode="safe-live")
+            ctrl_live._vision = _FakeEditVision()
+            with patch("freefall_agy.safe_controller._set_clipboard_text_win32", side_effect=pasted.append):
+                res_live = await run_instant(
+                    ctrl_live,
+                    "open notepad; paste hello",
+                    launcher=launched.append,
+                )
+            self.assertTrue(res_live["ok"], res_live)
+            self.assertEqual(launched, ["notepad.exe"])
+            self.assertEqual(pasted, ["hello"])
+            self.assertGreater(len(backend_live.events), 0)
+
+            # close tab (ctrl+w) MUST still trigger SafetyGate confirm unless confirm_risky=True
+            res_close = await run_instant(ctrl_live, "close tab")
+            self.assertFalse(res_close["ok"])
+            self.assertEqual(res_close["steps"][0]["safety"], "confirm")
+
+            res_close_ok = await run_instant(ctrl_live, "close tab", confirm_risky=True)
+            self.assertTrue(res_close_ok["ok"], res_close_ok)
+
+        asyncio.run(_run())
+
+    def test_mcp_server_exposes_freefall_quick(self) -> None:
+        from freefall_agy.mcp_server import build_server
+
+        ctrl, _ = self._make_ctrl(mode="dry-run")
+        ctrl._last_frame = _dummy_frame()
+        server = build_server(ctrl)
+
+        async def _run():
+            tools = {t.name for t in await server.list_tools()}
+            self.assertIn("freefall_quick", tools)
+            self.assertEqual(len(tools), 10)
+            res = await server.call_tool("freefall_quick", {"command": "scroll down 2; paste hello"})
+            content = res[0] if isinstance(res, tuple) else res
+            self.assertIn('"matched": true', content[0].text.lower())
+            self.assertIn('"ok": true', content[0].text.lower())
 
         asyncio.run(_run())
 

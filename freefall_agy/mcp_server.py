@@ -19,6 +19,7 @@ from mcp.server.fastmcp.server import Settings
 from mcp.types import ImageContent, TextContent
 
 from .agy_provider import check_agy_status
+from .instant_engine import run_instant
 from .safe_controller import DEFAULT_JPEG_QUALITY, MAX_LONG_EDGE, Mode, SafeController
 
 _controller: SafeController | None = None
@@ -46,15 +47,20 @@ def build_server(controller: SafeController | None = None) -> FastMCP:
         monitor: int = 1,
         max_edge: int = MAX_LONG_EDGE,
         quality: int = DEFAULT_JPEG_QUALITY,
+        grid: bool = False,
+        fresh: bool = False,
     ):
         """Capture the current Windows screen (password managers blacked out) plus mode,
-        paused/killed state, and active window metadata. Coordinates for freefall_act
-        are pixels in this returned JPEG image."""
+        paused/killed state, and active window metadata. Serves the warm RAM cache in <5 ms
+        when unchanged (set fresh=true to force capture). Set grid=true to overlay a labeled
+        A1..L8 coordinate grid for click_cell / double_cell / move_cell."""
         frame, meta = await asyncio.to_thread(
             _ctrl().capture_frame,
             monitor_index=monitor,
             max_edge=max_edge,
             quality=quality,
+            grid=grid,
+            fresh=fresh,
         )
         return [
             TextContent(type="text", text=json.dumps(meta)),
@@ -65,11 +71,29 @@ def build_server(controller: SafeController | None = None) -> FastMCP:
     async def freefall_scan(
         monitor: int = 1,
         max_lines: int = 80,
+        fresh: bool = False,
     ) -> dict[str, Any]:
         """Fastest way to read the screen: local Windows OCR text + screenshot-pixel (x, y)
         coordinates + live UIA focused element, with NO image offload (avoids an extra
-        read_file turn). Use freefall_observe when you need to inspect actual pixels/images."""
-        return await asyncio.to_thread(_ctrl().scan_screen, monitor_index=monitor, max_lines=max_lines)
+        read_file turn). Serves the warm RAM cache in <5 ms when unchanged (set fresh=true
+        to force a new scan)."""
+        return await asyncio.to_thread(_ctrl().scan_screen, monitor_index=monitor, max_lines=max_lines, fresh=fresh)
+
+    @mcp.tool()
+    async def freefall_quick(
+        command: str,
+        confirm_risky: bool = False,
+        text_after: bool = False,
+    ) -> dict[str, Any]:
+        """Execute common English commands (and chains separated by ';' or 'then') locally in
+        milliseconds with zero planning overhead. Examples: 'open notepad; paste hello',
+        'focus whatsapp', 'click Gamers', 'click cell D4', 'scroll down 5', 'next tab',
+        'save', 'copy', 'undo'. Passes through SafetyGate and Esc-Esc kill switch."""
+        res = await run_instant(_ctrl(), command, confirm_risky=confirm_risky)
+        if text_after:
+            await asyncio.sleep(0.08)
+            res["scan"] = await asyncio.to_thread(_ctrl().scan_screen, fresh=True)
+        return res
 
     @mcp.tool()
     async def freefall_act(
@@ -77,16 +101,17 @@ def build_server(controller: SafeController | None = None) -> FastMCP:
         confirm_risky: bool = False,
         observe_after: bool = False,
         text_after: bool = False,
+        grid_after: bool = False,
         observe_wait_ms: int = 100,
     ):
         """Run up to 12 Freefall command lines in order through Freefall's SafetyGate.
         Supports inline semantic verbs: 'focus "WhatsApp"', 'wait_text "Type a message" 1500',
-        'click_text "Gamers"', 'double_text "File"' plus standard 'click X Y', 'double X Y',
-        'type "hello"', 'press ctrl+t', 'scroll X Y DX DY', 'drag X1 Y1 X2 Y2', 'wait MS'.
+        'click_text "Gamers"', 'double_text "File"', 'click_cell D4', 'paste "lossless text"'
+        plus standard 'click X Y', 'double X Y', 'type "hello"', 'press ctrl+t', 'scroll X Y DX DY',
+        'drag X1 Y1 X2 Y2', 'wait MS'.
         FASTEST LOOP: pass text_after=true to get compact OCR + coords + focus state in the
-        same call with NO image offload (skips read_file!). Pass observe_after=true only when
-        you need to visually inspect pixels/images. Safe live mode pauses on intentional user
-        input while acting and stops immediately when Esc is pressed twice within 1 second."""
+        same call with NO image offload (skips read_file!). Pass observe_after=true (with optional
+        grid_after=true) when you need to visually inspect pixels/images."""
         results = await _ctrl().execute_lines(lines, confirm_risky=confirm_risky)
         if not observe_after and not text_after:
             return results
@@ -96,7 +121,7 @@ def build_server(controller: SafeController | None = None) -> FastMCP:
         if text_after and not observe_after:
             scan = await asyncio.to_thread(_ctrl().scan_screen)
             return {"results": results, "scan": scan}
-        frame, meta = await asyncio.to_thread(_ctrl().capture_frame)
+        frame, meta = await asyncio.to_thread(_ctrl().capture_frame, grid=grid_after)
         payload: dict[str, Any] = {"results": results, "observe": meta}
         if text_after:
             payload["scan"] = await asyncio.to_thread(_ctrl().scan_screen)
@@ -116,6 +141,7 @@ def build_server(controller: SafeController | None = None) -> FastMCP:
         query: str,
         observe_after: bool = False,
         text_after: bool = False,
+        grid_after: bool = False,
         observe_wait_ms: int = 100,
     ):
         """Bring a visible or minimized non-sensitive window to the front by title or executable
@@ -130,7 +156,7 @@ def build_server(controller: SafeController | None = None) -> FastMCP:
         if text_after and not observe_after:
             scan = await asyncio.to_thread(_ctrl().scan_screen)
             return {"result": res, "scan": scan}
-        frame, meta = await asyncio.to_thread(_ctrl().capture_frame)
+        frame, meta = await asyncio.to_thread(_ctrl().capture_frame, grid=grid_after)
         payload: dict[str, Any] = {"result": res, "observe": meta}
         if text_after:
             payload["scan"] = await asyncio.to_thread(_ctrl().scan_screen)

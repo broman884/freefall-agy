@@ -69,7 +69,11 @@ _INLINE_WAIT_TEXT_RE = re.compile(
     r'^\s*wait_text\s+(?:"([^"]+)"|\'([^\']+)\')(?:\s+(\d+))?\s*$',
     re.IGNORECASE,
 )
+_INLINE_CELL_RE = re.compile(r'^\s*(click_cell|double_cell|move_cell)\s+([A-Za-z])(\d+)\s*$', re.IGNORECASE)
+_INLINE_PASTE_RE = re.compile(r'^\s*paste\s+(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\')\s*$', re.IGNORECASE)
 _PID_EXE_TTL_S = 3.0
+GRID_COLS = 12
+GRID_ROWS = 8
 
 # Known desktop password manager executables (lowercase stem or filename)
 SENSITIVE_EXES = frozenset({
@@ -378,6 +382,130 @@ def focus_window_hwnd(hwnd: int) -> bool:
     return bool(user32.SetForegroundWindow(hwnd))
 
 
+def _unescape_quoted(raw: str) -> str:
+    """Unescape \\n, \\r, \\t, \\\", \\', and \\\\ safely without mangling UTF-8."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "'": "'", "\\": "\\"}
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n and raw[i + 1] in escapes:
+            out.append(escapes[raw[i + 1]])
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def cell_to_coords(
+    col_letter: str,
+    row_num: int,
+    width: int,
+    height: int,
+    cols: int = GRID_COLS,
+    rows: int = GRID_ROWS,
+) -> tuple[int, int]:
+    """Map a labeled grid cell (e.g. 'D', 4) to screenshot pixel center (x, y)."""
+    col_idx = ord(col_letter.upper()) - ord("A")
+    row_idx = row_num - 1
+    if not (0 <= col_idx < cols) or not (0 <= row_idx < rows):
+        max_col = chr(ord("A") + cols - 1)
+        raise ValueError(f"grid cell {col_letter.upper()}{row_num} out of bounds (A1..{max_col}{rows})")
+    x = int(round((col_idx + 0.5) * (width / float(cols))))
+    y = int(round((row_idx + 0.5) * (height / float(rows))))
+    return x, y
+
+
+def draw_labeled_grid(img: Any, cols: int = GRID_COLS, rows: int = GRID_ROWS) -> None:
+    """Draw a lightweight A1..L8 coordinate grid overlay directly onto a PIL Image."""
+    from PIL import ImageDraw
+
+    draw = ImageDraw.Draw(img, "RGBA")
+    w, h = img.size
+    cw = w / float(cols)
+    ch = h / float(rows)
+    for c in range(1, cols):
+        x = int(round(c * cw))
+        draw.line([(x, 0), (x, h)], fill=(0, 220, 255, 110), width=1)
+    for r in range(1, rows):
+        y = int(round(r * ch))
+        draw.line([(0, y), (w, y)], fill=(0, 220, 255, 110), width=1)
+    for r in range(rows):
+        for c in range(cols):
+            label = f"{chr(ord('A') + c)}{r + 1}"
+            x0 = int(round(c * cw)) + 2
+            y0 = int(round(r * ch)) + 2
+            draw.rectangle([x0, y0, x0 + 22, y0 + 13], fill=(0, 0, 0, 150))
+            draw.text((x0 + 2, y0 + 1), label, fill=(0, 255, 220, 235))
+
+
+def _set_clipboard_text_win32(text: str) -> None:
+    """Set Unicode text onto the Windows clipboard directly via Win32 ctypes (<1 ms)."""
+    if sys.platform != "win32":
+        raise RuntimeError("Win32 clipboard is Windows-only")
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+    encoded = (text + "\x00").encode("utf-16-le")
+    hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
+    if not hmem:
+        raise OSError("GlobalAlloc failed")
+    ptr = kernel32.GlobalLock(hmem)
+    if not ptr:
+        kernel32.GlobalFree(hmem)
+        raise OSError("GlobalLock failed")
+    ctypes.memmove(ptr, encoded, len(encoded))
+    kernel32.GlobalUnlock(hmem)
+
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.01)
+    else:
+        kernel32.GlobalFree(hmem)
+        raise OSError("OpenClipboard failed")
+    try:
+        user32.EmptyClipboard()
+        if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+            kernel32.GlobalFree(hmem)
+            raise OSError("SetClipboardData failed")
+    finally:
+        user32.CloseClipboard()
+
+
+def _thumb_diff(prev: bytes | None, cur: bytes) -> float:
+    """Mean absolute byte difference between two equal-length grayscale thumbnails."""
+    if prev is None or len(prev) != len(cur) or not cur:
+        return 255.0
+    total = 0
+    for a, b in zip(prev, cur):
+        d = a - b
+        total += -d if d < 0 else d
+    return total / float(len(cur))
+
+
 def _blackout_sensitive_rects(img: Any, mon_left: int, mon_top: int, windows: list[WindowInfo]) -> int:
     """Paint black over visible sensitive windows inside a PIL Image. Returns count masked."""
     from PIL import ImageDraw
@@ -425,6 +553,9 @@ class SafeController:
         mouse_move_threshold_px: int = 35,
         active_grace_s: float = 0.25,
         auto_resume_s: float | None = 2.0,
+        enable_cache: bool | None = None,
+        cache_interval_s: float = 0.35,
+        cache_max_age_s: float = 1.5,
     ) -> None:
         self.mode: Mode = mode
         self.clock = clock or SessionClock()
@@ -457,6 +588,21 @@ class SafeController:
         self._mouse_anchor: tuple[int, int] | None = None
         self._sct_local = threading.local()
         self._sct_instances: list[Any] = []
+        # Zero-wait RAM screen + OCR cache state
+        self._cache_interval_s = cache_interval_s
+        self._cache_max_age_s = cache_max_age_s
+        self._cache_lock = threading.Lock()
+        self._cached_frame: Frame | None = None
+        self._cached_frame_meta: dict[str, Any] | None = None
+        self._cached_frame_ts: float = 0.0
+        self._cached_scan: dict[str, Any] | None = None
+        self._cached_ocr_lines: list[dict[str, Any]] = []
+        self._cached_scan_ts: float = 0.0
+        self._last_thumb_bytes: bytes | None = None
+        self._last_fg_hwnd: int = 0
+        self._watcher_stop = threading.Event()
+        self._watcher_thread: threading.Thread | None = None
+        self._enable_cache = (install_hooks and sys.platform == "win32") if enable_cache is None else bool(enable_cache)
         self._install_hooks = install_hooks
         self._hook_started = False
         self.monitor = UserInputMonitor(
@@ -469,6 +615,8 @@ class SafeController:
             self.start_hooks()
             if self._vision is not None:
                 self._vision.warm_async()
+        if self._enable_cache and sys.platform == "win32":
+            self.start_watcher()
 
     def start_hooks(self) -> None:
         if self._hook_started or sys.platform != "win32":
@@ -488,7 +636,163 @@ class SafeController:
             pass
         self._hook_started = False
 
+    def invalidate_cache(self) -> None:
+        """Mark cached screen frame and OCR index stale so next read refreshes."""
+        with self._cache_lock:
+            self._cached_frame_ts = 0.0
+            self._cached_scan_ts = 0.0
+            self._last_thumb_bytes = None
+        self._last_ocr_lines = []
+
+    def start_watcher(self) -> None:
+        if sys.platform != "win32":
+            return
+        if self._watcher_thread is not None and self._watcher_thread.is_alive():
+            return
+        self._watcher_stop.clear()
+        self._watcher_thread = threading.Thread(
+            target=self._watcher_loop,
+            name="freefall-cache-watcher",
+            daemon=True,
+        )
+        self._watcher_thread.start()
+
+    def stop_watcher(self) -> None:
+        self._watcher_stop.set()
+        t = self._watcher_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+        self._watcher_thread = None
+
+    def _watcher_loop(self) -> None:
+        from PIL import Image
+
+        # Do an initial populate immediately, then wait cache_interval_s between ticks.
+        while not self._watcher_stop.is_set():
+            try:
+                if not self._acting and not self.killswitch.stopped:
+                    img, mon, _windows, fg, masked = self._grab_sanitized_image(monitor_index=1)
+                    thumb = img.convert("L").resize((64, 36), Image.Resampling.NEAREST).tobytes()
+                    fg_hwnd = fg.hwnd if fg is not None else 0
+                    with self._cache_lock:
+                        prev_thumb = self._last_thumb_bytes
+                        prev_hwnd = self._last_fg_hwnd
+                        has_frame = self._cached_frame is not None
+                        has_scan = self._cached_scan is not None
+                    diff = _thumb_diff(prev_thumb, thumb)
+                    now = time.monotonic()
+                    if diff >= 1.5 or fg_hwnd != prev_hwnd or not has_frame or (self._vision is not None and not has_scan):
+                        orig_w, orig_h = img.size
+                        idx = mon["idx"]
+                        geom = DisplayGeometry(
+                            display_id=idx,
+                            x=float(mon["left"]),
+                            y=float(mon["top"]),
+                            width_pt=float(orig_w),
+                            height_pt=float(orig_h),
+                            scale=1.0,
+                            is_main=(idx == 1),
+                        )
+                        long_edge = max(orig_w, orig_h)
+                        if long_edge > MAX_LONG_EDGE:
+                            scale = MAX_LONG_EDGE / float(long_edge)
+                            dst_w = max(1, int(orig_w * scale))
+                            dst_h = max(1, int(orig_h * scale))
+                            shot_img = img.resize((dst_w, dst_h), Image.Resampling.BILINEAR)
+                        else:
+                            dst_w, dst_h = orig_w, orig_h
+                            shot_img = img
+
+                        buf = io.BytesIO()
+                        shot_img.save(buf, format="JPEG", quality=DEFAULT_JPEG_QUALITY, optimize=False)
+                        jpeg = buf.getvalue()
+
+                        self._frame_seq += 1
+                        seq = self._frame_seq
+                        frame = Frame(
+                            jpeg=jpeg,
+                            width=dst_w,
+                            height=dst_h,
+                            t=self.clock.now(),
+                            seq=seq,
+                            display=geom,
+                            label=f"screen {idx} ({orig_w}x{orig_h} -> {dst_w}x{dst_h})",
+                        )
+                        base_meta = {
+                            "seq": seq,
+                            "width": dst_w,
+                            "height": dst_h,
+                            "coord_space": "screenshot_pixels",
+                            "grid": None,
+                            "display_width": orig_w,
+                            "display_height": orig_h,
+                            "scale_x": round(orig_w / dst_w, 4),
+                            "scale_y": round(orig_h / dst_h, 4),
+                            "masked_sensitive_windows": masked,
+                            "active_window": fg.to_dict() if fg else None,
+                        }
+                        with self._cache_lock:
+                            self._cached_frame = frame
+                            self._cached_frame_meta = base_meta
+                            self._cached_frame_ts = time.monotonic()
+                            self._last_thumb_bytes = thumb
+                            self._last_fg_hwnd = fg_hwnd
+                        self._last_frame = frame
+
+                        if self._vision is not None and not self._watcher_stop.is_set() and not self._acting:
+                            if max(orig_w, orig_h) > OCR_LONG_EDGE:
+                                o_scale = OCR_LONG_EDGE / float(max(orig_w, orig_h))
+                                ocr_img = img.resize(
+                                    (max(1, int(orig_w * o_scale)), max(1, int(orig_h * o_scale))),
+                                    Image.Resampling.BILINEAR,
+                                )
+                            else:
+                                ocr_img = img
+                            ocr_w, ocr_h = ocr_img.size
+                            raw_lines: list[dict[str, Any]] = []
+                            focus_info: dict[str, Any] | None = None
+                            ocr_error: str | None = None
+                            fd, tmp_path = tempfile.mkstemp(prefix="freefall_ocr_", suffix=".png")
+                            os.close(fd)
+                            try:
+                                ocr_img.save(tmp_path, format="PNG", compress_level=1)
+                                resp = self._vision.ocr_image_file(tmp_path)
+                            finally:
+                                try:
+                                    os.unlink(tmp_path)
+                                except Exception:
+                                    pass
+                            if resp.get("ok"):
+                                raw_lines = list(resp.get("lines") or [])
+                                focus_info = resp.get("focus") if isinstance(resp.get("focus"), dict) else None
+                            else:
+                                ocr_error = str(resp.get("error") or "OCR failed")
+                            scaled = scale_ocr_lines(raw_lines, ocr_w, ocr_h, dst_w, dst_h)
+                            compact = [{"text": ln["text"], "x": ln["x"], "y": ln["y"]} for ln in scaled]
+                            scan_payload = {
+                                **base_meta,
+                                "focused_element": focus_info,
+                                "ocr_total_lines": len(scaled),
+                                "ocr_lines": compact,
+                                "ocr_error": ocr_error,
+                            }
+                            with self._cache_lock:
+                                self._cached_scan = scan_payload
+                                self._cached_ocr_lines = scaled
+                                self._cached_scan_ts = time.monotonic()
+                            self._last_ocr_lines = scaled
+                    else:
+                        with self._cache_lock:
+                            if self._cached_frame is not None:
+                                self._cached_frame_ts = now
+                            if self._cached_scan is not None:
+                                self._cached_scan_ts = now
+            except Exception:
+                pass
+            self._watcher_stop.wait(self._cache_interval_s)
+
     def close(self) -> None:
+        self.stop_watcher()
         try:
             self.executor.release_all()
         except Exception:
@@ -632,6 +936,7 @@ class SafeController:
             "hook_error": self.monitor.error,
             "user_idle_s": None if idle == float("inf") else round(idle, 2),
             "frame_seq": self._frame_seq,
+            "cache_active": bool(self._watcher_thread is not None and self._watcher_thread.is_alive()),
         }
 
     def _grab_sanitized_image(self, monitor_index: int = 1) -> tuple[Any, dict[str, int], list[WindowInfo], WindowInfo | None, int]:
@@ -665,8 +970,33 @@ class SafeController:
         monitor_index: int = 1,
         max_edge: int = MAX_LONG_EDGE,
         quality: int = DEFAULT_JPEG_QUALITY,
+        grid: bool = False,
+        cols: int = GRID_COLS,
+        rows: int = GRID_ROWS,
+        fresh: bool = False,
     ) -> tuple[Frame, dict[str, Any]]:
         """Capture the primary (or specified) monitor with password managers blacked out."""
+        if (
+            not fresh
+            and not grid
+            and monitor_index == 1
+            and max_edge == MAX_LONG_EDGE
+            and quality == DEFAULT_JPEG_QUALITY
+        ):
+            now = time.monotonic()
+            with self._cache_lock:
+                c_frame = self._cached_frame
+                c_meta = self._cached_frame_meta
+                c_ts = self._cached_frame_ts
+            if c_frame is not None and c_meta is not None and c_ts > 0.0 and (now - c_ts) <= self._cache_max_age_s:
+                self._last_frame = c_frame
+                return c_frame, {
+                    **c_meta,
+                    **self.status(),
+                    "cached": True,
+                    "cache_age_ms": round((now - c_ts) * 1000.0, 1),
+                }
+
         from PIL import Image
 
         img, mon, _windows, fg, masked = self._grab_sanitized_image(monitor_index=monitor_index)
@@ -675,6 +1005,9 @@ class SafeController:
         if long_edge > max_edge:
             scale = max_edge / float(long_edge)
             img = img.resize((max(1, int(orig_w * scale)), max(1, int(orig_h * scale))), Image.Resampling.BILINEAR)
+
+        if grid:
+            draw_labeled_grid(img, cols=cols, rows=rows)
 
         q = min(max(int(quality), 20), 95)
         buf = io.BytesIO()
@@ -708,12 +1041,14 @@ class SafeController:
             "width": frame.width,
             "height": frame.height,
             "coord_space": "screenshot_pixels",
+            "grid": f"A1..{chr(ord('A') + cols - 1)}{rows}" if grid else None,
             "display_width": orig_w,
             "display_height": orig_h,
             "scale_x": round(orig_w / img.width, 4),
             "scale_y": round(orig_h / img.height, 4),
             "masked_sensitive_windows": masked,
             "active_window": fg.to_dict() if fg else None,
+            "cached": False,
         }
         return frame, meta
 
@@ -724,12 +1059,38 @@ class SafeController:
         coord_edge: int = MAX_LONG_EDGE,
         ocr_edge: int = OCR_LONG_EDGE,
         max_lines: int = 80,
+        fresh: bool = False,
     ) -> dict[str, Any]:
         """Fast local text+coord scan via Windows.Media.Ocr + UIA FocusedElement.
 
         Returns compact screenshot-pixel coordinates with NO image offload, saving an
         entire `read_file` LLM round-trip on every observation.
         """
+        if (
+            not fresh
+            and monitor_index == 1
+            and coord_edge == MAX_LONG_EDGE
+            and ocr_edge == OCR_LONG_EDGE
+        ):
+            now = time.monotonic()
+            with self._cache_lock:
+                c_scan = self._cached_scan
+                c_lines = self._cached_ocr_lines
+                c_ts = self._cached_scan_ts
+                c_frame = self._cached_frame
+            if c_scan is not None and c_ts > 0.0 and (now - c_ts) <= self._cache_max_age_s:
+                if c_frame is not None:
+                    self._last_frame = c_frame
+                if c_lines:
+                    self._last_ocr_lines = c_lines
+                return {
+                    **c_scan,
+                    **self.status(),
+                    "ocr_lines": list(c_scan.get("ocr_lines") or [])[:max_lines],
+                    "cached": True,
+                    "cache_age_ms": round((now - c_ts) * 1000.0, 1),
+                }
+
         from PIL import Image
 
         img, mon, _windows, fg, masked = self._grab_sanitized_image(monitor_index=monitor_index)
@@ -818,6 +1179,7 @@ class SafeController:
             "ocr_total_lines": len(scaled),
             "ocr_lines": compact,
             "ocr_error": ocr_error,
+            "cached": False,
         }
 
     def _safe_focus_targets(self) -> tuple[dict[str, Any], ...]:
@@ -859,8 +1221,8 @@ class SafeController:
                 return {"ok": True, "dry_run": True, "window": w.to_dict()}
             ok = focus_window_hwnd(w.hwnd)
             if ok:
-                # Stale OCR from the previous window must never be reused by click_text.
-                self._last_ocr_lines = []
+                # Stale OCR/frame from the previous window must never be reused after focus change.
+                self.invalidate_cache()
             result: dict[str, Any] = {"ok": ok, "window": w.to_dict()}
             if not ok:
                 result["error"] = (
@@ -998,7 +1360,43 @@ class SafeController:
                     coord_verb = "double" if verb_name == "double_text" else "click"
                     raw_line_for_parse = f"{coord_verb} {hit_ln['x']} {hit_ln['y']}"
                 else:
-                    raw_line_for_parse = raw_line
+                    # Inline `click_cell D4` / `double_cell D4` / `move_cell D4` verb.
+                    cell_match = _INLINE_CELL_RE.match(raw_line)
+                    paste_match = _INLINE_PASTE_RE.match(raw_line) if not cell_match else None
+                    if cell_match:
+                        if active_frame is None:
+                            results.append({
+                                "line": raw_line,
+                                "ok": False,
+                                "error": "no screen frame yet; call freefall_observe or freefall_scan first",
+                            })
+                            break
+                        c_verb = cell_match.group(1).lower().replace("_cell", "")
+                        try:
+                            cx, cy = cell_to_coords(
+                                cell_match.group(2),
+                                int(cell_match.group(3)),
+                                active_frame.width,
+                                active_frame.height,
+                            )
+                        except ValueError as exc:
+                            results.append({"line": raw_line, "ok": False, "error": str(exc)})
+                            continue
+                        raw_line_for_parse = f"{c_verb} {cx} {cy}"
+                    elif paste_match:
+                        raw_inner = paste_match.group(1) if paste_match.group(1) is not None else paste_match.group(2)
+                        paste_text = _unescape_quoted(raw_inner)
+                        # Validate against SafetyGate using `type "..."` text rules first.
+                        escaped = (
+                            paste_text.replace("\\", "\\\\")
+                            .replace('"', '\\"')
+                            .replace("\n", "\\n")
+                            .replace("\r", "\\r")
+                            .replace("\t", "\\t")
+                        )
+                        raw_line_for_parse = f'type "{escaped}"'
+                    else:
+                        raw_line_for_parse = raw_line
 
                 w = active_frame.width if active_frame else None
                 h = active_frame.height if active_frame else None
@@ -1128,10 +1526,16 @@ class SafeController:
                     })
                     continue
 
-                exec_res = await self.executor.execute(cmd, active_frame)
-                if exec_res.error is None and cmd.verb in ("click", "double", "press", "scroll", "drag"):
-                    # UI likely changed; force next click_text to re-scan instead of clicking stale text.
-                    self._last_ocr_lines = []
+                if _INLINE_PASTE_RE.match(raw_line):
+                    paste_cmd = parse_line("press ctrl+v", width=w, height=h, index=idx)
+                    assert isinstance(paste_cmd, Command)
+                    _set_clipboard_text_win32(cmd.args["text"])
+                    exec_res = await self.executor.execute(paste_cmd, active_frame)
+                else:
+                    exec_res = await self.executor.execute(cmd, active_frame)
+                if exec_res.error is None and (cmd.verb in ("click", "double", "press", "scroll", "drag", "type") or _INLINE_PASTE_RE.match(raw_line)):
+                    # UI likely changed; invalidate cached frame/OCR so post-action reads are fresh.
+                    self.invalidate_cache()
                 results.append({
                     "line": raw_line,
                     "ok": exec_res.error is None,
